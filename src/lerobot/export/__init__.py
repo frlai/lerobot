@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Optional numerical pipeline export. Annotations do not import LEAPP."""
+"""Optional model-component export. Annotation and state declarations are import-light."""
 
 from .annotations import export_semantics
+from .state import StateBinding
 
-__all__ = ["export_semantics"]
+__all__ = ["StateBinding", "export_semantics"]

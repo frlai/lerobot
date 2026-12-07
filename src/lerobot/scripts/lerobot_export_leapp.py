@@ -14,27 +14,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Export a saved ACT policy, including its processors, using LEAPP."""
+"""Export a checkpoint's model-owned processors, chunk inference, and predictions."""
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
+
+import numpy as np
+import torch
 
 from lerobot.configs import parser
 from lerobot.envs import EnvConfig, PushtEnvConfig, make_task_env
-from lerobot.export.act import DEFAULT_ACT_CHECKPOINT, DEFAULT_ACT_REVISION, load_act_pipeline
-from lerobot.export.exporter import export_pipeline
+from lerobot.envs.utils import prepare_canonical_observation
+from lerobot.export.act import DEFAULT_ACT_CHECKPOINT, DEFAULT_ACT_REVISION
+from lerobot.export.annotations import discover_semantics
+from lerobot.export.component import load_model_component
+from lerobot.export.exporter import discover_component, export_pipeline
 from lerobot.utils.utils import init_logging
 
 
 @dataclass
 class LeappExportConfig:
+    """Checkpoint export settings and a source of canonical model input examples."""
+
     checkpoint_path: str = DEFAULT_ACT_CHECKPOINT
     revision: str | None = None
-    output_dir: Path = Path("outputs/export/act_pusht")
+    output_dir: Path = Path("outputs/export/model")
+    samples_path: Path | None = None
     env: EnvConfig = field(default_factory=PushtEnvConfig)
+    device: str = "cpu"
+    fps: float | None = None
     backend: str = "onnx"
+    discover_only: bool = False
 
     def __post_init__(self) -> None:
         """Pin the example checkpoint without applying its revision to other models."""
@@ -42,37 +55,66 @@ class LeappExportConfig:
             self.revision = DEFAULT_ACT_REVISION
 
 
+def load_samples(path: Path) -> list[dict[str, Any]]:
+    """Read safe NPZ examples with one leading sample dimension per external key.
+
+    Numeric arrays contain canonical model-facing values, including float BCHW
+    images. Unicode/string arrays become ordinary Python strings/lists; object
+    arrays and pickled values are never loaded.
+    """
+    with np.load(path, allow_pickle=False) as archive:
+        arrays = {name: archive[name] for name in archive.files}
+    if not arrays or any(value.ndim == 0 for value in arrays.values()):
+        raise ValueError("Sample NPZ must contain arrays with a leading sample dimension")
+    lengths = {len(value) for value in arrays.values()}
+    if len(lengths) != 1 or next(iter(lengths)) == 0:
+        raise ValueError("Sample NPZ arrays must have the same nonzero number of examples")
+    return [
+        {
+            name: (
+                np.char.decode(values[index], "utf-8") if values.dtype.kind == "S" else values[index]
+            ).tolist()
+            if values.dtype.kind in "US"
+            else torch.from_numpy(np.array(values[index], copy=True))
+            for name, values in arrays.items()
+        }
+        for index in range(next(iter(lengths)))
+    ]
+
+
 @parser.wrap()
 def export_main(cfg: LeappExportConfig) -> Path:
-    """Capture five seeded real observations and export their complete numerical path."""
-    if not isinstance(cfg.env, PushtEnvConfig):
-        raise ValueError(
-            "The checkpoint export CLI currently qualifies PushT; use export_pipeline for other inputs"
-        )
-    pipeline = load_act_pipeline(cfg.checkpoint_path, cfg.revision, fps=cfg.env.fps)
-    env = make_task_env(cfg.env, n_envs=1)
-    try:
-        samples = [env.reset(seed=seed)[0] for seed in range(5)]
-        descriptor = env.descriptor
-        for feature in descriptor.features:
-            if feature.names:
-                pipeline._leapp_semantics["inputs"].setdefault(feature.name, {})["axes"] = [
-                    None,
-                    {"kind": "element", "names": list(feature.names)},
-                ]
-        names = descriptor.action_feature.names
-        if names:
-            pipeline._leapp_semantics["outputs"]["action_chunk"]["axes"][-1] = {
-                "kind": "element",
-                "names": list(names),
-            }
-        pipeline.provenance["environment_semantics"] = descriptor.semantics
-        return export_pipeline(pipeline, samples, cfg.output_dir, backend=cfg.backend)
-    finally:
-        env.close()
+    """Export the model component or write its input/output/state discovery template."""
+    fps = cfg.fps if cfg.samples_path is not None else cfg.env.fps
+    component = load_model_component(cfg.checkpoint_path, cfg.revision, device=cfg.device, fps=fps)
+    if cfg.samples_path is not None:
+        samples = load_samples(cfg.samples_path)
+    else:
+        if not isinstance(cfg.env, PushtEnvConfig):
+            raise ValueError(
+                "Environment sampling currently qualifies PushT; supply --samples_path for other inputs"
+            )
+        env = make_task_env(cfg.env, n_envs=1)
+        try:
+            # Observation preparation remains LeRobot-owned, outside the exported model component.
+            samples = [prepare_canonical_observation(env.reset(seed=seed)[0]) for seed in range(5)]
+            component.semantics = discover_semantics(
+                component.policy, component.preprocessor, features=env.descriptor.features, fps=fps
+            )
+            component.provenance["environment_semantics"] = env.descriptor.semantics
+        finally:
+            env.close()
+    if cfg.discover_only:
+        report = discover_component(component, samples)
+        cfg.output_dir.mkdir(parents=True, exist_ok=True)
+        template = cfg.output_dir / "template.json"
+        template.write_text(json.dumps(report, indent=2) + "\n")
+        return template
+    return export_pipeline(component, samples, cfg.output_dir, backend=cfg.backend)
 
 
 def main() -> None:
+    """Run the command-line entry point."""
     init_logging()
     # parser.wrap supplies the configuration when the entry point has no arguments.
     cast(Callable[[], Path], export_main)()

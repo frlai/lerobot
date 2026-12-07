@@ -34,8 +34,10 @@ import torch
 import yaml
 
 from lerobot.envs.utils import prepare_canonical_observation
-from lerobot.export.act import DEFAULT_ACT_CHECKPOINT, DEFAULT_ACT_REVISION, load_act_pipeline
+from lerobot.export.act import DEFAULT_ACT_CHECKPOINT, DEFAULT_ACT_REVISION
+from lerobot.export.component import load_model_component
 from lerobot.export.runtime import LeappRunner
+from lerobot.export.values import clone_values
 from lerobot.scripts.lerobot_eval_leapp import LeappEvalConfig, evaluate, pusht_observation
 from lerobot.scripts.lerobot_export_leapp import LeappExportConfig, export_main
 
@@ -54,7 +56,7 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
     description = yaml.safe_load(bundle.read_text())
     assert len(description["models"]) == 1
     assert description["models"]["policy"]["parameters"]["backend"] == "onnx"
-    pipeline = load_act_pipeline(checkpoint_path, revision)
+    pipeline = load_model_component(checkpoint_path, revision, fps=10.0)
     runner = LeappRunner(bundle)
     importlib.import_module("gym_pusht")
     env = gym.make(
@@ -82,10 +84,11 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
                 )
             elif seed % 3 == 1:
                 observation["observation.state"] += np.array([[5.0, -3.0]], dtype=np.float32)
+            observation = prepare_canonical_observation(observation)
             compare(runner.predict_action_chunk(observation), pipeline(observation)["action_chunk"])
             samples.append(observation)
 
-        saved_observation = {key: value.copy() for key, value in samples[0].items()}
+        saved_observation = clone_values(samples[0])
         owned_chunk = runner.predict_action_chunk(samples[0])
         saved_chunk = owned_chunk.clone()
         owned_action = runner.select_action(samples[0])
@@ -93,12 +96,12 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
         runner.predict_action_chunk(samples[1])
         runner.reset()
         for key, expected in saved_observation.items():
-            np.testing.assert_array_equal(samples[0][key], expected)
+            torch.testing.assert_close(samples[0][key], expected, rtol=0, atol=0)
         torch.testing.assert_close(owned_chunk, saved_chunk, rtol=0, atol=0)
         torch.testing.assert_close(owned_action, saved_action, rtol=0, atol=0)
 
         # A whole-chunk postprocessor must agree with the original per-action call.
-        batch = pipeline.preprocessor(prepare_canonical_observation(samples[0]))
+        batch = pipeline.preprocessor(samples[0])
         chunk = pipeline.policy.predict_action_chunk(batch)
         per_action = torch.stack([pipeline.postprocessor(chunk[:, i]) for i in range(chunk.shape[1])], dim=1)
         torch.testing.assert_close(pipeline.postprocessor(chunk), per_action, rtol=0, atol=0)
@@ -116,9 +119,7 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
             for step in range(steps):
                 observation = samples[step % len(samples)]
                 native = pipeline.postprocessor(
-                    pipeline.policy.select_action(
-                        pipeline.preprocessor(prepare_canonical_observation(observation))
-                    )
+                    pipeline.policy.select_action(pipeline.preprocessor(observation))
                 )
                 compare(runner.select_action(observation), native)
                 schedule_steps += 1
@@ -127,7 +128,11 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
         relocated = output_dir / "relocated"
         shutil.copytree(bundle.parent, relocated)
         fixture = output_dir / "observation.npz"
-        np.savez(fixture, image=samples[0]["observation.image"], state=samples[0]["observation.state"])
+        np.savez(
+            fixture,
+            image=samples[0]["observation.image"].numpy(),
+            state=samples[0]["observation.state"].numpy(),
+        )
         output = output_dir / "relocated_output.npy"
         subprocess.run(
             [
@@ -162,14 +167,12 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
             raw, _ = env.reset(seed=seed)
             reward_sum, max_reward, success = 0.0, 0.0, False
             for step in range(300):
-                observation = pusht_observation(raw)
+                observation = prepare_canonical_observation(pusht_observation(raw))
                 if step % pipeline.policy.config.n_action_steps == 0:
                     compare(runner.predict_action_chunk(observation), pipeline(observation)["action_chunk"])
                     rollout_comparisons += 1
                 action = pipeline.postprocessor(
-                    pipeline.policy.select_action(
-                        pipeline.preprocessor(prepare_canonical_observation(observation))
-                    )
+                    pipeline.policy.select_action(pipeline.preprocessor(observation))
                 )
                 raw, reward, terminated, truncated, info = env.step(action.cpu().numpy()[0])
                 reward_sum += float(reward)
@@ -217,6 +220,8 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
         },
         "bundle": str(bundle),
         "capture_samples": 5,
+        "model_only": True,
+        "input_format": "canonical",
         "fresh_samples": len(samples),
         "schedule_steps": schedule_steps,
         "shared_rollout_chunk_comparisons": rollout_comparisons,

@@ -3090,8 +3090,8 @@ wheels = [
 
 [[package]]
 name = "leapp"
-version = "0.8.1"
-source = { registry = "https://pypi.org/simple" }
+version = "0.8.2"
+source = { git = "https://github.com/nvidia-isaac/leapp.git?rev=78d6093f9551452346a3c8c8ac2945d2fcaa83bc#78d6093f9551452346a3c8c8ac2945d2fcaa83bc" }
 dependencies = [
     { name = "fast-sugiyama" },
     { name = "onnx" },
@@ -3101,9 +3101,6 @@ dependencies = [
     { name = "pyyaml" },
     { name = "safetensors" },
     { name = "torch" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/2f/46/ce80f279ecc5bfe93df26c424bf4f3578b226cc6ab05e53cef29a324bec6/leapp-0.8.1-py3-none-any.whl", hash = "sha256:3b6456c890d41e50712c4fb739bbe4faf0c53305dc2bc75d477b67be9dde9a54", size = 247439, upload-time = "2026-11-16T06:24:53.04Z" },
 ]
 
 [[package]]
@@ -3699,7 +3696,7 @@ requires-dist = [
     { name = "jupyter", marker = "extra == 'notebook'", specifier = ">=1.0.0,<2.0.0" },
     { name = "kernels", marker = "extra == 'fineart-vla-kernels'", specifier = ">=0.14.1,<0.15.0" },
     { name = "lancedb", marker = "extra == 'lancedb'", specifier = ">=0.37.1,<1.0.0" },
-    { name = "leapp", marker = "extra == 'leapp'", specifier = "==0.8.1" },
+    { name = "leapp", marker = "extra == 'leapp'", git = "https://github.com/nvidia-isaac/leapp.git?rev=78d6093f9551452346a3c8c8ac2945d2fcaa83bc" },
     { name = "lerobot", extras = ["accelerate-dep"], marker = "extra == 'lingbot-va'" },
     { name = "lerobot", extras = ["accelerate-dep"], marker = "extra == 'smolvla'" },
     { name = "lerobot", extras = ["accelerate-dep"], marker = "extra == 'training'" },

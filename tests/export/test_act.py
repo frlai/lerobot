@@ -111,24 +111,18 @@ def test_invalid_control_rate(checkpoint, fps):
         ACTPipeline(policy, preprocessor, postprocessor, fps=fps, provenance={})
 
 
-def test_unqualified_postprocessor_rejected(checkpoint):
-    class StatefulStep(IdentityProcessorStep):
+def test_custom_processors_and_hooks_use_native_path(checkpoint):
+    class CustomIdentity(IdentityProcessorStep):
         pass
 
-    _, policy, preprocessor, _ = checkpoint
-    _, postprocessor = make_act_pre_post_processors(policy.config)
-    postprocessor.steps = [StatefulStep()]
-    with pytest.raises(ValueError, match="Unsupported ACT postprocessor StatefulStep"):
-        ACTPipeline(policy, preprocessor, postprocessor, fps=10, provenance={})
-
-
-def test_hooks_and_temporal_ensemble_rejected(checkpoint):
-    _, policy, _, postprocessor = checkpoint
-    preprocessor, _ = make_act_pre_post_processors(policy.config)
-    preprocessor.register_before_step_hook(lambda *_: None)
-    with pytest.raises(ValueError, match="hooks"):
-        ACTPipeline(policy, preprocessor, postprocessor, fps=10, provenance={})
-    preprocessor.before_step_hooks.clear()
+    _, policy, _, _ = checkpoint
+    preprocessor, postprocessor = make_act_pre_post_processors(policy.config)
+    postprocessor.steps = [CustomIdentity()]
+    calls = []
+    preprocessor.register_before_step_hook(lambda index, _: calls.append(index))
+    pipeline = ACTPipeline(policy, preprocessor, postprocessor, fps=10, provenance={})
+    assert pipeline(observation())["action_chunk"].shape == (1, 3, 2)
+    assert calls == list(range(len(preprocessor.steps)))
     policy.config.temporal_ensemble_coeff = 0.01
     try:
         with pytest.raises(ValueError, match="temporal ensembling"):
@@ -172,7 +166,8 @@ def test_saved_rename_chain_keeps_semantics_at_raw_boundary(checkpoint, renamed_
         rtol=0,
         atol=0,
     )
-    assert pipeline._leapp_semantics["inputs"] == {"observation.images.raw": {"kind": "image"}}
+    assert pipeline.semantics["inputs"]["observation.images.raw"] == {"kind": "image"}
+    assert "observation.image" not in pipeline.semantics["inputs"]
     both = renamed_observation()
     both["observation.image"] = both["observation.images.raw"].copy()
     with pytest.raises(ValueError, match="Both .*after rename_map"):

@@ -12,142 +12,315 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Capture existing deterministic numerical callables as one portable LEAPP node."""
+"""Model-component capture with distributed IO boundaries and native LEAPP metadata."""
 
+import importlib.util
 import re
 import shutil
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 import yaml
 
 from lerobot.utils.import_utils import _leapp_available, require_package
 
-from .annotations import port_aliases, resolve_semantics
+from .annotations import semantic_descriptions
+from .state import StateBinding, discover_states
+from .values import clone_values, describe_values, flatten_values, unflatten_values
 
 if TYPE_CHECKING or _leapp_available:
     import leapp
 
-type TensorMap = Mapping[str, torch.Tensor | np.ndarray]
+
+def _merge_items(target: dict[str, Any], incoming: dict[str, Any]) -> None:
+    for name, child in incoming.items():
+        if name not in target:
+            target[name] = child
+        elif target[name]["kind"] == child["kind"] == "dict":
+            _merge_items(target[name]["items"], child["items"])
+        else:
+            raise ValueError(f"Model IO path is already registered: {name!r}")
 
 
-def _copy_values(values: TensorMap) -> dict[str, Any]:
-    return {
-        key: value.detach().clone() if isinstance(value, torch.Tensor) else value.copy()
-        for key, value in values.items()
-    }
+def discover_component(component: Any, samples: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Template an existing model component without introducing a second inference path."""
+    batches = list(samples)
+    if not batches:
+        raise ValueError("At least one discovery sample is required")
+    reset = getattr(component, "reset", lambda: None)
+    reset()
+    try:
+        with torch.no_grad():
+            outputs = component(clone_values(batches[0]))
+        template: dict[str, Any] = {
+            "inputs": describe_values(batches[0]),
+            "outputs": describe_values(outputs),
+        }
+    finally:
+        reset()
+    template["states"] = discover_states(component, batches) if hasattr(component, "reset") else []
+    return template
 
 
-def _validate_values(values: TensorMap, direction: str) -> None:
-    if not isinstance(values, Mapping) or not values:
-        raise ValueError(f"Pipeline {direction} must be a nonempty mapping of named arrays/tensors")
-    port_aliases(values)
-    for key, value in values.items():
-        if not isinstance(value, (torch.Tensor, np.ndarray)):
-            raise TypeError(f"Pipeline {direction} {key!r} must be an array or tensor")
+class ExportSession:
+    """Collect model inputs and outputs at multiple sites within each inference call.
+
+    ``inputs`` returns traced values; callers must use those returned values.
+    ``outputs`` collects final model results. A sample's output boundary is
+    finalized once on leaving ``sample()``, preserving all computation between
+    distributed reads and writes. Playback and controllers belong outside samples.
+    """
+
+    def __init__(
+        self,
+        output_dir: str | Path,
+        *,
+        name: str = "policy",
+        backend: str = "onnx",
+        component: Any = None,
+        config: Mapping[str, Any] | None = None,
+        max_cached_io: int = 5,
+        states: Iterable[StateBinding] = (),
+    ) -> None:
+        """Configure one model graph and its optional state/patch declarations."""
+        self.name, self.backend, self.component = name, backend, component
+        self.bundle_path = Path(output_dir).resolve() / name / f"{name}.yaml"
+        self.config = deepcopy(dict(config or {}))
+        self.max_cached_io = max_cached_io
+        patches = getattr(component, "patches", None)
+        self.states = tuple(states) + tuple(getattr(patches, "states", ()))
+        if len({state.name for state in self.states}) != len(self.states):
+            raise ValueError("State names must be unique")
+        self._patches = patches
+        self._stack = ExitStack()
+        self._sample_active = False
+        self._sample_count = 0
+        self._input_tree: dict[str, Any] | None = None
+        self._output_tree: dict[str, Any] | None = None
+        self._described: dict[str, set[str]] = {"inputs": set(), "outputs": set()}
+        self._original_states: list[tuple[StateBinding, torch.Tensor, torch.Tensor]] = []
+        self._pending_outputs: dict[str, Any] = {}
+        self._input_values: dict[str, Any] = {}
+        self._input_items: dict[str, Any] = {}
+        self._output_items: dict[str, Any] = {}
+
+    def __enter__(self) -> "ExportSession":
+        """Install export-only patches and start a fresh LEAPP session."""
+        require_package("leapp", "leapp")
+        if not hasattr(leapp.annotate, "set_semantics"):
+            raise RuntimeError("This integration requires LEAPP with merged deferred semantics (PR #61)")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.name):
+            raise ValueError("Export name must be a Python identifier")
+        if self.backend not in {"onnx", "onnx-dynamo", "onnx-torchscript", "pt2", "jit-trace"}:
+            raise ValueError(f"Unsupported export backend: {self.backend!r}")
+        if leapp.ExportManager.is_interpret_graph_enabled():
+            raise RuntimeError("Cannot export inside an active LEAPP capture session")
+        if self.bundle_path.parent.exists():
+            raise FileExistsError(f"Export directory already exists: {self.bundle_path.parent}")
+        try:
+            configure = getattr(self._patches, "configure", None)
+            self._stack.enter_context(configure(self.component) if configure else nullcontext())
+            for state in self.states:
+                value = state.getter()
+                if not isinstance(value, torch.Tensor):
+                    raise TypeError(f"State {state.name!r} must be a Torch tensor")
+                self._original_states.append((state, value, value.detach().clone()))
+            leapp.start(
+                name=self.name,
+                save_path=str(self.bundle_path.parent.parent),
+                max_cached_io=self.max_cached_io,
+                patching=list(getattr(self._patches, "functions", ())),
+            )
+            # Static declarations can describe ports before their first values exist.
+            for direction in ("inputs", "outputs"):
+                descriptions = semantic_descriptions(self.component, direction)
+                self._set_semantics(direction, descriptions)
+            for state in self.states:
+                if state.semantics:
+                    fields = dict(state.semantics)
+                    if fields.get("axes") is not None:
+                        fields["axes"] = [
+                            leapp.Axis(**axis) if isinstance(axis, Mapping) else axis
+                            for axis in fields["axes"]
+                        ]
+                    leapp.annotate.set_semantics(
+                        self.name,
+                        states=[leapp.TensorSemantics(state.name, **fields)],
+                        allow_unregistered_ports=True,
+                    )
+            return self
+        except BaseException:
+            if leapp.ExportManager.is_interpret_graph_enabled():
+                leapp.stop()
+            self._restore()
+            self._remove_incomplete()
+            raise
+
+    def _set_semantics(self, direction: str, descriptions: list[Any]) -> None:
+        pending = [item for item in descriptions if item.name not in self._described[direction]]
+        if pending:
+            leapp.annotate.set_semantics(self.name, **{direction: pending}, allow_unregistered_ports=True)
+            self._described[direction].update(item.name for item in pending)
+
+    @contextmanager
+    def sample(self):
+        """Capture one model invocation; state updates finalize with all collected outputs."""
+        if self._sample_active:
+            raise RuntimeError("Capture samples cannot be nested")
+        self._sample_active = True
+        self._pending_outputs, self._input_values = {}, {}
+        self._input_items, self._output_items = {}, {}
+        try:
+            for binding in self.states:
+                value = binding.getter()
+                traced = leapp.annotate.state_tensors(self.name, {binding.name: value})
+                binding.setter(traced.clone())
+            yield self
+            if not self._pending_outputs:
+                raise ValueError("A model sample must publish at least one output")
+            input_tree = {"kind": "dict", "items": self._input_items}
+            output_tree = {"kind": "dict", "items": self._output_items}
+            if self._input_tree is None:
+                self._input_tree, self._output_tree = input_tree, output_tree
+            elif input_tree != self._input_tree or output_tree != self._output_tree:
+                raise ValueError("Model IO structure changed across capture samples")
+            for binding in self.states:
+                binding.setter(leapp.annotate.update_state(self.name, {binding.name: binding.getter()}))
+            leapp.annotate.output_tensors(self.name, self._pending_outputs, export_with=self.backend)
+            self._sample_count += 1
+        finally:
+            self._sample_active = False
+
+    def inputs(self, values: Mapping[str, Any]) -> dict[str, Any]:
+        """Register another group of inputs at its actual model boundary."""
+        if not self._sample_active:
+            raise RuntimeError("Register inputs inside session.sample()")
+        if not isinstance(values, Mapping) or not values:
+            raise ValueError("Model inputs must be a nonempty named mapping")
+        flat, tree = flatten_values(values)
+        if (
+            any(isinstance(value, str) for value in flat.values())
+            and importlib.util.find_spec("leapp.backends.string") is None
+        ):
+            raise RuntimeError("String inputs require a LEAPP build with string tracing (PR #102)")
+        if set(flat) & self._input_values.keys():
+            raise ValueError(
+                "Input ports must be registered once per sample; use distinct names for distinct reads"
+            )
+        self._set_semantics("inputs", semantic_descriptions(self.component, "inputs", flat))
+        traced_flat = {}
+        if flat:
+            traced = leapp.annotate.input_tensors(self.name, clone_values(flat))
+            traced_values = (traced,) if len(flat) == 1 else traced
+            traced_flat = dict(zip(flat, traced_values, strict=True))
+        self._input_values.update(traced_flat)
+        _merge_items(self._input_items, tree["items"])
+        return unflatten_values(tree, traced_flat)
+
+    def outputs(self, values: Mapping[str, Any]) -> None:
+        """Discover another group of final model outputs without prematurely closing the node."""
+        if not self._sample_active:
+            raise RuntimeError("Register outputs inside session.sample()")
+        if not isinstance(values, Mapping) or not values:
+            raise ValueError("Model outputs must be a nonempty named mapping")
+        flat, tree = flatten_values(values)
+        if (
+            any(isinstance(value, str) for value in flat.values())
+            and importlib.util.find_spec("leapp.backends.string") is None
+        ):
+            raise RuntimeError("String outputs require a LEAPP build with string tracing (PR #102)")
+        if self._pending_outputs.keys() & flat.keys():
+            raise ValueError("Output ports must be unique within a sample")
+        self._set_semantics("outputs", semantic_descriptions(self.component, "outputs", flat))
+        self._pending_outputs.update(flat)
+        _merge_items(self._output_items, tree["items"])
+
+    def _restore(self) -> None:
+        with torch.no_grad():
+            for state, value, snapshot in self._original_states:
+                value.copy_(snapshot)
+                state.setter(value)
+        self._stack.close()
+
+    def _remove_incomplete(self) -> None:
+        if self.bundle_path.parent.exists():
+            shutil.rmtree(self.bundle_path.parent)
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        """Restore source objects and compile only completed successful captures."""
+        try:
+            leapp.stop()
+            if exc_type is not None:
+                return
+            if not self._sample_count:
+                raise ValueError("At least one capture sample is required")
+            metadata = {
+                **self.config,
+                "schema_version": 2,
+                "input_tree": self._input_tree,
+                "output_tree": self._output_tree,
+            }
+            metadata.setdefault("provenance", {})["leapp_version"] = leapp.__version__
+            leapp.compile_graph(
+                visualize=False,
+                validate=True,
+                strict=True,
+                rtol=1e-4,
+                atol=1e-4,
+                graph_configs=leapp.GraphConfigs(extra={"lerobot": metadata}),
+            )
+            description = yaml.safe_load(self.bundle_path.read_text())
+            # LEAPP owns pruning, variable shapes, and its public port names.
+            for direction in ("input", "output"):
+                ports = description["pipeline"][f"{direction}s"]
+                metadata[f"{direction}_ports"] = {
+                    port: f"{node}/{port}" for node, names in ports.items() for port in names
+                }
+            description["pipeline"]["configs"]["lerobot"] = metadata
+            self.bundle_path.write_text(yaml.safe_dump(description, sort_keys=False))
+        except BaseException:
+            self._remove_incomplete()
+            raise
+        finally:
+            self._restore()
+            if exc_type is not None:
+                self._remove_incomplete()
 
 
 def export_pipeline(
-    pipeline: Callable[[dict[str, Any]], TensorMap],
-    samples: Iterable[TensorMap],
+    pipeline: Callable[[dict[str, Any]], Mapping[str, Any]],
+    samples: Iterable[Mapping[str, Any]],
     output_dir: str | Path,
     *,
     name: str = "policy",
     backend: str = "onnx",
+    config: Mapping[str, Any] | None = None,
+    states: Iterable[StateBinding] = (),
 ) -> Path:
-    """Export one fixed-shape, deterministic numerical pipeline and validate its samples.
-
-    ``pipeline`` runs unchanged on independent copies of each sample. Include all
-    numeric pre/postprocessing inside that callable. Samples must share input keys,
-    shapes and dtypes, and must exercise the configuration intended for deployment.
-    Python data-dependent branches and arbitrary mutable state are not qualified.
-
-    The returned YAML and every file in its directory form the deployment bundle.
-    Existing bundles are never overwritten. Export errors restore LEAPP patches and
-    remove the incomplete directory created by this call.
-    """
-    require_package("leapp", "leapp")
-    if leapp.__version__ != "0.8.1":
-        raise RuntimeError(f"This integration requires leapp==0.8.1, found {leapp.__version__}")
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-        raise ValueError("Export name must be a Python identifier")
-    if backend not in {"onnx", "onnx-dynamo", "onnx-torchscript", "pt2", "jit-trace"}:
-        raise ValueError(f"Unsupported export backend: {backend!r}")
-    if leapp.ExportManager.is_interpret_graph_enabled():
-        raise RuntimeError("Cannot export inside an active LEAPP capture session")
+    """Export a whole model component; use ExportSession for distributed input/output hooks."""
     batches = list(samples)
     if not batches:
         raise ValueError("At least one capture sample is required")
-    for batch in batches:
-        _validate_values(batch, "inputs")
-    first = batches[0]
-    signature = {key: (tuple(value.shape), str(value.dtype)) for key, value in first.items()}
-    for batch in batches[1:]:
-        if {key: (tuple(value.shape), str(value.dtype)) for key, value in batch.items()} != signature:
-            raise ValueError("Capture samples must have identical input keys, shapes and dtypes")
-    input_aliases = port_aliases(first)
-    bundle_dir = Path(output_dir).resolve() / name
-    if bundle_dir.exists():
-        raise FileExistsError(f"Export directory already exists: {bundle_dir}")
-    deployment = deepcopy(getattr(pipeline, "_leapp_deployment", {}))
-    output_aliases: dict[str, str] | None = None
-    output_signature = None
-    try:
-        leapp.start(name=name, save_path=str(bundle_dir.parent), max_cached_io=len(batches))
-        try:
-            with torch.inference_mode():
-                for batch in batches:
-                    values = _copy_values({key: batch[key] for key in first})
-                    traced = leapp.annotate.input_tensors(
-                        name, resolve_semantics(pipeline, "inputs", values, input_aliases)
-                    )
-                    traced_values = (traced,) if len(values) == 1 else traced
-                    outputs = pipeline(dict(zip(values, traced_values, strict=True)))
-                    _validate_values(outputs, "outputs")
-                    current_signature = {
-                        key: (tuple(value.shape), str(value.dtype)) for key, value in outputs.items()
-                    }
-                    if output_aliases is None:
-                        output_aliases = port_aliases(outputs)
-                        output_signature = current_signature
-                    elif current_signature != output_signature:
-                        raise ValueError("Pipeline output keys, shapes and dtypes changed across samples")
-                    outputs = {key: outputs[key] for key in output_aliases}
-                    leapp.annotate.output_tensors(
-                        name,
-                        resolve_semantics(pipeline, "outputs", outputs, output_aliases),
-                        export_with=backend,
-                    )
-        finally:
-            leapp.stop()
-        metadata = {
-            **deployment,
-            "schema_version": 1,
-            "input_aliases": {key: f"{name}/{alias}" for key, alias in input_aliases.items()},
-            "output_aliases": {key: f"{name}/{alias}" for key, alias in (output_aliases or {}).items()},
-        }
-        metadata.setdefault("provenance", {})["leapp_version"] = leapp.__version__
-        leapp.compile_graph(
-            visualize=False,
-            validate=True,
-            strict=True,
-            rtol=1e-4,
-            atol=1e-4,
-            graph_configs=leapp.GraphConfigs(extra={"lerobot": metadata}),
-        )
-        bundle = bundle_dir / f"{name}.yaml"
-        description = yaml.safe_load(bundle.read_text())
-        live_inputs = {
-            f"{node}/{port}" for node, ports in description["pipeline"]["inputs"].items() for port in ports
-        }
-        if live_inputs != set(metadata["input_aliases"].values()):
-            raise ValueError("Some declared observations are unused; remove unused keys from capture samples")
-        return bundle
-    except BaseException:
-        if bundle_dir.exists():
-            shutil.rmtree(bundle_dir)
-        raise
+    deployment = (
+        config
+        if config is not None
+        else getattr(pipeline, "export_config", getattr(pipeline, "_leapp_deployment", {}))
+    )
+    session = ExportSession(
+        output_dir,
+        name=name,
+        backend=backend,
+        component=pipeline,
+        config=deployment,
+        max_cached_io=len(batches),
+        states=states,
+    )
+    with session:
+        for batch in batches:
+            with session.sample():
+                session.outputs(pipeline(session.inputs(batch)))
+    return session.bundle_path

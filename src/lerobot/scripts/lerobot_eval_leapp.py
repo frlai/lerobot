@@ -24,6 +24,7 @@ from typing import Any
 import draccus
 import gymnasium as gym
 import numpy as np
+import torch
 
 from lerobot.export.runtime import LeappRunner
 from lerobot.utils.import_utils import require_package
@@ -49,11 +50,24 @@ class LeappEvalConfig:
     env: PushTEvalConfig = field(default_factory=PushTEvalConfig)
 
 
-def pusht_observation(observation: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """Name and batch raw PushT observations; all numerical preprocessing stays in the model."""
+def pusht_observation(
+    observation: dict[str, np.ndarray], *, input_format: str = "raw"
+) -> dict[str, np.ndarray | torch.Tensor]:
+    """Prepare LeRobot observation components outside a model-only artifact.
+
+    Schema-1 bundles retain their raw BHWC boundary. New model components receive
+    the same float BCHW images prepared by LeRobot's ordinary observation path.
+    Model-owned normalization remains inside the exported component.
+    """
+    image = observation["pixels"]
+    state = np.asarray(observation["agent_pos"], dtype=np.float32)
+    if input_format == "raw":
+        return {"observation.image": image[None], "observation.state": state[None]}
+    if input_format != "canonical":
+        raise ValueError(f"Unsupported bundle input_format: {input_format!r}")
     return {
-        "observation.image": observation["pixels"][None],
-        "observation.state": np.asarray(observation["agent_pos"], dtype=np.float32)[None],
+        "observation.image": torch.from_numpy(image.copy()).permute(2, 0, 1).float().div(255).unsqueeze(0),
+        "observation.state": torch.from_numpy(state.copy()).unsqueeze(0),
     }
 
 
@@ -75,6 +89,7 @@ def evaluate(cfg: LeappEvalConfig) -> dict[str, Any]:
     runner = LeappRunner(cfg.bundle_path)
     if not math.isclose(runner.config.get("control_fps", float("nan")), cfg.env.fps):
         raise ValueError("Environment FPS must match the bundle's control_fps.")
+    input_format = runner.config.get("input_format", "raw" if runner.schema_version == 1 else "canonical")
     env = gym.make(
         cfg.env.task,
         obs_type="pixels_agent_pos",
@@ -90,7 +105,7 @@ def evaluate(cfg: LeappEvalConfig) -> dict[str, Any]:
             steps = 0
             for _ in range(cfg.env.episode_length):
                 steps += 1
-                action_batch = runner.select_action(pusht_observation(observation))
+                action_batch = runner.select_action(pusht_observation(observation, input_format=input_format))
                 if action_batch.shape[0] != 1 or tuple(action_batch.shape[1:]) != env.action_space.shape:
                     raise ValueError("Exported actions must match PushT's action shape with batch size one.")
                 action = action_batch.cpu().numpy()[0]

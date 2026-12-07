@@ -1,0 +1,172 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A model-owned processor/inference component, independent of rollout scheduling."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable, Mapping
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any
+
+import torch
+from huggingface_hub import HfApi
+
+from lerobot.configs import PreTrainedConfig
+from lerobot.policies.chunk import ExecutionMode
+from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+from lerobot.policies.pretrained import PreTrainedPolicy
+from lerobot.processor import (
+    DeviceProcessorStep,
+    PolicyProcessorPipeline,
+    policy_output_to_transition,
+    transition_to_policy_action,
+    transition_to_prediction,
+)
+
+from .annotations import discover_semantics
+from .patches import ModelPatches, get_model_patches
+
+
+class ModelComponent:
+    """Execute native preprocessing, direct chunk inference, and action postprocessing.
+
+    Inputs have already undergone LeRobot's ordinary observation preparation:
+    canonical keys, float BCHW images, state tensors, and task fields. ``prepare``
+    is an explicit compatibility boundary for callers using another representation.
+    Playback, controller dispatch, and observation acquisition remain with LeRobot.
+    The policy author's ``chunk_inference_spec`` declares that its canonical
+    processor pair supports full chunks. A caller supplying a different pair
+    must qualify that behavior; layout checks alone cannot prove it. Model-owned
+    memory needs state discovery and explicit bindings before export.
+    """
+
+    def __init__(
+        self,
+        policy: PreTrainedPolicy,
+        preprocessor: PolicyProcessorPipeline,
+        postprocessor: PolicyProcessorPipeline,
+        *,
+        fps: float | None = None,
+        prepare: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        provenance: Mapping[str, Any] | None = None,
+        patches: ModelPatches | None = None,
+    ) -> None:
+        """Honor the policy author's direct-chunk contract and declare export ownership."""
+        if fps is not None and (isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0):
+            raise ValueError("The control rate must be finite and positive")
+        self.chunk_spec = policy.chunk_inference_spec()
+        if not self.chunk_spec.current_observation_only or ExecutionMode.CHUNK not in self.chunk_spec.modes:
+            raise ValueError("ModelComponent requires the policy's declared current-observation chunk mode")
+        self.policy = policy
+        self.preprocessor = preprocessor
+        self.postprocessor = postprocessor
+        self.prepare = prepare
+        self.provenance = dict(provenance or {})
+        self.patches = patches if patches is not None else get_model_patches(policy.config.type)
+        self.export_config: dict[str, Any] = {
+            "action_output": "action_chunk",
+            "n_action_steps": self.chunk_spec.execution_steps,
+            "provenance": self.provenance,
+            "model_only": True,
+            "input_format": "canonical",
+        }
+        if fps is not None:
+            self.export_config["control_fps"] = fps
+        self.semantics = discover_semantics(policy, preprocessor, fps=fps)
+
+    @property
+    def _leapp_deployment(self) -> dict[str, Any]:
+        """Read the public configuration through the original integration spelling."""
+        return self.export_config
+
+    @property
+    def _leapp_semantics(self) -> dict[str, Any]:
+        """Read the public semantics through the original integration spelling."""
+        return self.semantics
+
+    @torch.no_grad()
+    def __call__(self, observations: dict[str, Any]) -> dict[str, Any]:
+        """Run the existing native inference path and preserve auxiliary predictions."""
+        inputs = self.prepare(observations) if self.prepare is not None else observations
+        batch = self.preprocessor(inputs)
+        transition = policy_output_to_transition(self.policy.predict_action_chunk(batch))
+        actions = transition_to_policy_action(transition)
+        if actions.ndim != 3 or actions.shape[1] != self.chunk_spec.prediction_steps:
+            raise ValueError(
+                "Policy action chunk does not match its declared [batch, prediction_steps, action] layout"
+            )
+        canonical = self.postprocessor(actions)
+        if (
+            not isinstance(canonical, torch.Tensor)
+            or canonical.ndim != 3
+            or canonical.shape[:2] != actions.shape[:2]
+        ):
+            raise ValueError(
+                "The native postprocessor must preserve the declared action chunk batch and horizon"
+            )
+        outputs: dict[str, Any] = {"action_chunk": canonical}
+        prediction = transition_to_prediction(transition)
+        if prediction:
+            outputs["prediction"] = prediction
+        return outputs
+
+    def reset(self) -> None:
+        """Reset native model-owned session state without implementing playback."""
+        self.policy.reset()
+        self.preprocessor.reset()
+        self.postprocessor.reset()
+
+
+def load_model_component(
+    checkpoint: str | Path,
+    revision: str | None = None,
+    *,
+    device: str = "cpu",
+    fps: float | None = None,
+) -> ModelComponent:
+    """Strictly load the native policy class and saved processors from one revision."""
+    source = str(checkpoint)
+    resolved_revision = revision
+    if not Path(source).is_dir() and not (revision and re.fullmatch(r"[0-9a-f]{40}", revision)):
+        resolved_revision = HfApi().model_info(source, revision=revision).sha
+    config = PreTrainedConfig.from_pretrained(
+        source, revision=resolved_revision, cli_overrides=[f"--device={device}"]
+    )
+    patches = get_model_patches(config.type)
+    context = patches.configure_config(config) if patches.configure_config is not None else nullcontext()
+    with context:
+        policy = get_policy_class(config.type).from_pretrained(
+            source, config=config, revision=resolved_revision, strict=True
+        )
+    preprocessor, postprocessor = make_pre_post_processors(
+        config,
+        pretrained_path=source,
+        pretrained_revision=resolved_revision,
+    )
+    for step in preprocessor.steps:
+        if isinstance(step, DeviceProcessorStep):
+            step.device = device
+            step.__post_init__()
+    return ModelComponent(
+        policy,
+        preprocessor,
+        postprocessor,
+        fps=fps,
+        provenance={"checkpoint": source, "checkpoint_revision": resolved_revision},
+        patches=patches,
+    )

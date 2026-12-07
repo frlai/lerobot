@@ -97,7 +97,7 @@ dependencies = [
 [project.optional-dependencies]
 
 # Full numerical pipeline export and bundle replay; not needed by normal policies.
-leapp = ["leapp==0.8.1"]
+leapp = ["leapp @ git+https://github.com/nvidia-isaac/leapp.git@78d6093f9551452346a3c8c8ac2945d2fcaa83bc"]
 
 # ── Feature-scoped extras ──────────────────────────────────
 lancedb = [
