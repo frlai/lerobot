@@ -29,10 +29,10 @@ import numpy as np
 import torch
 
 from lerobot.lerobot_types import EnvTransition, TransitionKey
-from lerobot.processor.pipeline import ProcessorStep
 from lerobot.utils.constants import OBS_STATE
 
 from ._compiler import pi05_compiler_compatibility
+from ._processors import clear_processor_transitions, processor_cache_context
 
 
 class _StateTextEncoder(torch.nn.Module):
@@ -144,23 +144,6 @@ def configure_config(config: Any) -> Iterator[None]:
         config.compile_model = original
 
 
-def _processor_steps(component: Any) -> Iterator[ProcessorStep]:
-    pending = [
-        step
-        for name in ("preprocessor", "postprocessor")
-        for step in getattr(getattr(component, name, None), "steps", ())
-        if isinstance(step, ProcessorStep)
-    ]
-    visited: set[int] = set()
-    while pending:
-        step = pending.pop()
-        if id(step) in visited:
-            continue
-        visited.add(id(step))
-        yield step
-        pending.extend(child for child in vars(step).values() if isinstance(child, ProcessorStep))
-
-
 @contextmanager
 def validation_context(component: Any, backend: str) -> Iterator[None]:
     """Offload source weights only while PT2 validates its independent compiled weights."""
@@ -169,9 +152,7 @@ def validation_context(component: Any, backend: str) -> Iterator[None]:
         return
     # ProcessorStep.reset() does not release its last transition. These cached
     # traced values otherwise retain the entire source-weight capture graph.
-    for step in _processor_steps(component):
-        if hasattr(step, "_current_transition"):
-            step._current_transition = None
+    clear_processor_transitions(component)
     policy: torch.nn.Module = component.policy
     devices = {value.device for value in policy.parameters()} | {value.device for value in policy.buffers()}
     if len(devices) > 1:
@@ -223,12 +204,7 @@ def configure(component: Any) -> Iterator[None]:
             return original(step, transition)
         return _prepare_state_tokenizer(step, transition)
 
-    with pi05_compiler_compatibility():
-        previous_transitions = [
-            (step, step._current_transition)
-            for step in _processor_steps(component)
-            if hasattr(step, "_current_transition")
-        ]
+    with pi05_compiler_compatibility(), processor_cache_context(component):
         policy = getattr(component, "policy", None)
         valid_convolutions: list[torch.nn.Conv2d] = []
         if policy is not None:
@@ -248,5 +224,3 @@ def configure(component: Any) -> Iterator[None]:
             processor_type.__call__ = original
             for module in valid_convolutions:
                 module.padding = "valid"
-            for step, transition in previous_transitions:
-                step._current_transition = transition

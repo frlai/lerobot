@@ -242,6 +242,14 @@ def play_episode(host, config, suite, task_id, seed, video_path, *, shadow=None)
             "shared_chunk_comparisons": comparisons,
             "video": str(video_path),
         }
+    except BaseException as error:
+        if frames:
+            diagnostic = video_path.with_name(f"{video_path.stem}-diagnostic{video_path.suffix}")
+            try:
+                write_video(diagnostic, frames, fps=int(env.descriptor.fps))
+            except Exception as video_error:
+                error.add_note(f"Saving partial diagnostic video also failed: {video_error}")
+        raise
     finally:
         env.close()
 

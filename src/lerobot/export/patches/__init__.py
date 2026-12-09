@@ -27,6 +27,11 @@ from .pi05 import (
     configure_config as configure_pi05_config,
     validation_context as validate_pi05_context,
 )
+from .smolvla import (
+    configure as configure_smolvla,
+    configure_config as configure_smolvla_config,
+    make_function_patches as smolvla_function_patches,
+)
 
 if TYPE_CHECKING:
     from leapp import FunctionPatch
@@ -44,7 +49,7 @@ class ModelPatches:
     Adaptations must preserve numerical code and restore their source objects.
     """
 
-    functions: tuple[FunctionPatch, ...] = ()
+    functions: tuple[FunctionPatch, ...] | Callable[[Any], tuple[FunctionPatch, ...]] = ()
     states: tuple[StateBinding, ...] = ()
     configure: Callable[[Any], AbstractContextManager[Any]] | None = None
     configure_config: Callable[[Any], AbstractContextManager[Any]] | None = None
@@ -61,6 +66,12 @@ _MODEL_PATCHES: dict[str, ModelPatches] = {
         validation_context=validate_pi05_context,
         inference_inputs={"noise": "noise"},
         backend_params={"onnx": {"opset_version": 22}, "onnx-dynamo": {"opset_version": 22}},
+    ),
+    "smolvla": ModelPatches(
+        functions=smolvla_function_patches,
+        configure=configure_smolvla,
+        configure_config=configure_smolvla_config,
+        inference_inputs={"noise": "noise"},
     ),
 }
 

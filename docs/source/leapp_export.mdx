@@ -147,6 +147,65 @@ NVIDIA_TF32_OVERRIDE=0 uv run --no-sync python examples/leapp/replay_bundle.py \
 
 ONNX diagnostics retained the original model and tokenizer without linear/kernel compatibility patches. With LEAPP's default BASIC optimization, one gripper command changed sign (raw maximum error `1.85914`), so this backend is not qualified for this checkpoint. Disabling ORT optimizations in a diagnostic process reduced the raw maximum to `0.02517`. Across 250 predicted actions, controller translation-goal error had maximum L2 **0.3644 mm**, maximum L1 **0.5959 mm**, and RMS L2 **0.1394 mm**; rotation-goal error was at most **0.0535°**, with **0/250** gripper-sign disagreements. The sum of per-command translation-error norms reached **7.776 mm** over a 50-action chunk. These command-goal diagnostics do not establish physical tracking error or a 0.5 mm accumulated trajectory budget. The installed [OSC_POSE controller](https://github.com/ARISE-Initiative/robosuite/blob/v1.4.0/robosuite/controllers/config/osc_pose.json) scales clipped translation commands by 50 mm/unit and rotation by 0.5 rad/unit; the [Panda gripper](https://github.com/ARISE-Initiative/robosuite/blob/v1.4.0/robosuite/models/grippers/panda_gripper.py) uses sign. No runtime optimization override or linear/kernel patch was added to the integration. The qualified PT2 run needed no tolerance relaxation.
 
+## SmolVLA
+
+SmolVLA uses the shared `ModelComponent` boundary: canonical images, state, live task text, and explicit diffusion `noise` enter the artifact; saved preprocessing, tokenization, all native denoising steps, and saved action decoding produce the full action chunk. LeRobot plays the configured `n_action_steps` from each chunk.
+
+The scoped adapter preserves the native trailing-newline rule through LEAPP's public regex adapter and packed UTF-8 operations. It restores processor caches and the original newline method after capture or failure. Construction temporarily disables nested `torch.compile`; it preserves the native model's precision and `load_vlm_weights` setting. No attention or linear kernels are replaced.
+
+Install `--extra smolvla` alongside the LEAPP and LIBERO extras and build the tokenizer operators as above. `examples/leapp/qualify_smolvla.py` pins `BurgQ/smolvla-libero-bs32-100k` at `238fb0654cd598e287f8b6c2d64bd09af239c76f` and the original SmolVLM2 tokenizer/configuration at `4cde9d208e19519c36917aa170fffc7e381aa0ad`. Its report records five captured observations, twenty fresh inputs, isolated relocated replay, resets, and complete native/exported LIBERO episodes. This checkpoint has a 50-action chunk and plays 10 actions before refilling. Its mixed FP32/BF16 computation requires a suitable backend; CPU ONNX Runtime lacks required BF16 kernels.
+
+Use the qualified CUDA PT2 path:
+
+```bash
+uv sync --locked --extra leapp --extra smolvla --extra libero --extra evaluation --extra test
+uv run --no-sync leapp-build-operators tokenizer
+MUJOCO_GL=egl NVIDIA_TF32_OVERRIDE=0 uv run --no-sync \
+  python examples/leapp/qualify_smolvla.py \
+  --backend=pt2 --device=cuda --n-episodes=2 \
+  --output-dir=outputs/qualification/smolvla
+```
+
+CUDA PT2 passed all five captured observations and twenty fresh inputs with maximum action error **0** at the unchanged `rtol=1e-4`, `atol=1e-4`. Relocated, offline replay also matched exactly with original policy, processor, Transformers, and tokenizer imports blocked. The final offline native/exported LIBERO Spatial task-0 pairs both succeeded on seeds 0 and 1 in matching **75- and 87-step** episodes, with **8 and 9** chunk refills and reward **1.0** each. The native backbone configuration revision was verified against the pinned snapshot with Hub access disabled; resets and caller-buffer ownership also passed. ONNX CUDA diagnostics reached raw action differences up to **0.04496** and failed strict validation; that backend is not qualified for this checkpoint. No tolerance relaxation or numerical kernel patch was used.
+
+## TD-MPC
+
+TD-MPC keeps its native MPC algorithm, CEM loops, warm starts, random sampling, and action queue in LeRobot. `export_tdmpc()` exports seven numerical components: saved input normalization, the encoder, transition/reward network, actor mean, critic ensemble, value network, and saved action decoding. A small `tdmpc.json` manifest connects their native LEAPP bundles. Candidate dimensions have explicit bounds derived from the existing planner configuration. This initial qualification covers the state/keypoint PushT checkpoint.
+
+```python
+from lerobot.export.tdmpc import (
+    ExportedTDMPCModel, export_tdmpc, load_tdmpc_processors,
+)
+
+# Load an evaluation-mode native policy and its saved processors first.
+# samples contains canonical, unnormalized observations with native batch shapes.
+manifest = export_tdmpc(
+    policy, (preprocessor, postprocessor), samples,
+    "outputs/export/tdmpc", backend="pt2",
+)
+policy.model = ExportedTDMPCModel(manifest)
+policy.model_target = None  # Inference only; remove the unused eager target weights.
+preprocessor, postprocessor = load_tdmpc_processors(manifest)
+
+policy.reset()
+action = postprocessor(policy.select_action(preprocessor(observation)))
+```
+
+The original planner class remains necessary for control. Exported numerical components can load independently with source policy and processor imports blocked. Copy the whole manifest directory when deploying. The wrapper retains no eager neural parameters; stochastic actor noise and critic subsampling use the native host RNG sequence.
+
+```bash
+CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  OPENBLAS_NUM_THREADS=1 SDL_VIDEODRIVER=dummy \
+  uv run --no-sync python examples/leapp/qualify_tdmpc.py \
+  --backend=pt2 --output-dir=outputs/qualification/tdmpc
+```
+
+The harness strictly loads all 184 neural state entries from `alexandersoare/tdmpc_pusht_keypoints` at `9c64ed53dd93328027371f6022d6ab8fbdad5dac`, retaining eight legacy statistics entries for saved processors. CPU PT2 passed five capture samples and 180 fresh comparisons over twenty observations and candidate batches of 1, 51, and 563, with maximum error **0**. All **300** shared rollout actions matched exactly. Native and exported seed-0 videos are byte-identical; each episode lasted 300 steps, had summed reward **277.0541474**, and reached the time limit without task success. This is export fidelity, not evidence that the checkpoint reliably solves PushT.
+
+PT2 is the default for TD-MPC. An ONNX diagnostic passed neural comparisons within `3.0518e-5`, but native MPC amplified those differences into action differences of about **31.925 pixels**. That path is not qualified for this checkpoint. PushT action units are target pixels; they do not establish a millimetre error bound. No kernel or planner patches were added to suppress this difference.
+
+Qualification scripts retain native/exported MP4 videos and `report.json` beside the bundles. If an episode raises after rendering frames, its partial video is saved with a `-diagnostic` suffix before the error is re-raised. Diagnostic clips must remain labeled as failed or incomplete runs when attached to a PR.
+
 ## Deploy with LeRobot
 
 ```bash

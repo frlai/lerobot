@@ -131,6 +131,9 @@ class ExportSession:
         try:
             configure = getattr(self._patches, "configure", None)
             self._stack.enter_context(configure(self.component) if configure else nullcontext())
+            functions = getattr(self._patches, "functions", ())
+            if callable(functions):
+                functions = functions(self.component)
             for state in self.states:
                 value = state.getter()
                 if not isinstance(value, torch.Tensor):
@@ -140,7 +143,7 @@ class ExportSession:
                 name=self.name,
                 save_path=str(self.bundle_path.parent.parent),
                 max_cached_io=self.max_cached_io,
-                patching=list(getattr(self._patches, "functions", ())),
+                patching=list(functions),
             )
             # Static declarations can describe ports before their first values exist.
             for direction in ("inputs", "outputs"):
