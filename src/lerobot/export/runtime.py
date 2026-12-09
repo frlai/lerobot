@@ -33,7 +33,31 @@ if TYPE_CHECKING or _leapp_available:
 
 if TYPE_CHECKING:
     from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.lerobot_types import EnvTransition, PolicyAction
     from lerobot.policies.pretrained import PreTrainedPolicy
+    from lerobot.processor import PolicyProcessorPipeline
+
+
+def make_identity_processors() -> tuple[
+    "PolicyProcessorPipeline[dict[str, Any], dict[str, Any]]",
+    "PolicyProcessorPipeline[PolicyAction, PolicyAction]",
+]:
+    """Create host pipelines that preserve every prepared model input.
+
+    Use these with ``LeappRunner.as_policy`` because the bundle already owns
+    numerical preprocessing and action decoding. Auxiliary inputs such as
+    diffusion noise must survive the native transition conversion unchanged.
+    """
+    # Standalone artifact replay must not import LeRobot's processor implementations.
+    from lerobot.processor.converters import create_transition
+    from lerobot.processor.factory import make_policy_processor_pipelines
+
+    def preserve_batch(batch: dict[str, Any]) -> "EnvTransition":
+        return create_transition(complementary_data=batch)
+
+    preprocessor, postprocessor = make_policy_processor_pipelines([], [])
+    preprocessor.to_transition = preserve_batch
+    return preprocessor, postprocessor
 
 
 def _tree_ports(tree: Mapping[str, Any]) -> set[str]:
@@ -96,6 +120,9 @@ class LeappRunner:
         self._input_specs = {
             name: self._port_description(port, "inputs") for name, port in self.input_ports.items()
         }
+        self._input_devices = {
+            name: self.manager.nodes[port.split("/", 1)[0]].device for name, port in self.input_ports.items()
+        }
         self._actions: deque[torch.Tensor] = deque()
         self._queued_shapes: dict[str, tuple[int, ...]] = {}
 
@@ -117,9 +144,12 @@ class LeappRunner:
         inputs: dict[str, Any] = {}
         for name, spec in self._input_specs.items():
             value = values[name]
-            if spec["dtype"] in ("string", "str"):
+            if spec.get("kind") == "string":
                 if not isinstance(value, str):
                     raise TypeError(f"Observation {name!r} requires a Python string.")
+                capacity = parse_shape_contract(spec)["shape"][1] - 8
+                if len(value.encode("utf-8")) > capacity:
+                    raise ValueError(f"Observation {name!r} exceeds its {capacity}-byte capacity.")
                 inputs[self.input_ports[name]] = value
                 continue
             if not isinstance(value, (np.ndarray, torch.Tensor)):
@@ -134,7 +164,7 @@ class LeappRunner:
             )
             if tensor.is_floating_point() and not torch.isfinite(tensor).all():
                 raise ValueError(f"Observation {name!r} contains non-finite values.")
-            inputs[self.input_ports[name]] = tensor
+            inputs[self.input_ports[name]] = tensor.to(self._input_devices[name])
         return inputs
 
     def _run_flat(self, inputs: Any) -> dict[str, Any]:
@@ -149,7 +179,7 @@ class LeappRunner:
                 present in its input template are optional; unknown fields fail.
 
         Returns:
-            Owned nested tensors and strings, independent of future runs and resets.
+            Owned nested tensor outputs, independent of future runs and resets.
         """
         outputs = self._run_flat(inputs)
         return unflatten_values(self._output_tree, outputs) if self._output_tree else outputs
@@ -216,7 +246,9 @@ class LeappRunner:
     def reset(self) -> None:
         """Discard playback actions and restore fixed feedback state from the bundle."""
         self.invalidate_actions()
-        self.manager.reset()
+        # PolicyRunner inference can leave inference tensors in LEAPP's retained buffers.
+        with torch.inference_mode():
+            self.manager.reset()
 
     def _policy_inputs(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         # Processor converters may add scalar transition bookkeeping. Select model
@@ -234,7 +266,7 @@ class LeappRunner:
     def as_policy(self, config: "PreTrainedConfig") -> "PreTrainedPolicy":
         """Adapt this component to LeRobot's existing ``PolicyRunner``.
 
-        Pass the caller's original policy config and identity processor pipelines:
+        Pass the caller's original policy config and ``make_identity_processors()``:
         the exported component already owns normalization and action decoding.
         This optional integration imports the policy base, but never the original
         policy implementation or its weights. RTC and separate text queries are

@@ -3090,8 +3090,8 @@ wheels = [
 
 [[package]]
 name = "leapp"
-version = "0.8.2"
-source = { git = "https://github.com/nvidia-isaac/leapp.git?rev=78d6093f9551452346a3c8c8ac2945d2fcaa83bc#78d6093f9551452346a3c8c8ac2945d2fcaa83bc" }
+version = "0.9.0"
+source = { git = "https://github.com/nvidia-isaac/leapp.git?rev=7f613bd6a632133a6b431a193e16aa5a5eed5223#7f613bd6a632133a6b431a193e16aa5a5eed5223" }
 dependencies = [
     { name = "fast-sugiyama" },
     { name = "onnx" },
@@ -3421,6 +3421,7 @@ lawam = [
 ]
 leapp = [
     { name = "leapp" },
+    { name = "onnxruntime" },
 ]
 lekiwi = [
     { name = "pyserial" },
@@ -3696,7 +3697,7 @@ requires-dist = [
     { name = "jupyter", marker = "extra == 'notebook'", specifier = ">=1.0.0,<2.0.0" },
     { name = "kernels", marker = "extra == 'fineart-vla-kernels'", specifier = ">=0.14.1,<0.15.0" },
     { name = "lancedb", marker = "extra == 'lancedb'", specifier = ">=0.37.1,<1.0.0" },
-    { name = "leapp", marker = "extra == 'leapp'", git = "https://github.com/nvidia-isaac/leapp.git?rev=78d6093f9551452346a3c8c8ac2945d2fcaa83bc" },
+    { name = "leapp", marker = "extra == 'leapp'", git = "https://github.com/nvidia-isaac/leapp.git?rev=7f613bd6a632133a6b431a193e16aa5a5eed5223" },
     { name = "lerobot", extras = ["accelerate-dep"], marker = "extra == 'lingbot-va'" },
     { name = "lerobot", extras = ["accelerate-dep"], marker = "extra == 'smolvla'" },
     { name = "lerobot", extras = ["accelerate-dep"], marker = "extra == 'training'" },
@@ -3873,6 +3874,7 @@ requires-dist = [
     { name = "num2words", marker = "extra == 'smolvla'", specifier = ">=0.5.14,<0.6.0" },
     { name = "numpy", specifier = ">=2.0.0,<2.3.0" },
     { name = "onnx", marker = "extra == 'unitree-g1'", specifier = ">=1.16.0,<2.0.0" },
+    { name = "onnxruntime", marker = "extra == 'leapp'", specifier = ">=1.23" },
     { name = "onnxruntime", marker = "extra == 'unitree-g1'", specifier = ">=1.16.0,<2.0.0" },
     { name = "openai", marker = "extra == 'annotations'", specifier = ">=1.40,<2.0" },
     { name = "opencv-python-headless", specifier = ">=4.9.0,<4.14.0" },

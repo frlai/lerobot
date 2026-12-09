@@ -97,7 +97,10 @@ dependencies = [
 [project.optional-dependencies]
 
 # Full numerical pipeline export and bundle replay; not needed by normal policies.
-leapp = ["leapp @ git+https://github.com/nvidia-isaac/leapp.git@78d6093f9551452346a3c8c8ac2945d2fcaa83bc"]
+leapp = [
+    "leapp @ git+https://github.com/nvidia-isaac/leapp.git@7f613bd6a632133a6b431a193e16aa5a5eed5223",
+    "onnxruntime>=1.23",  # Native tokenizer runtime API.
+]
 
 # ── Feature-scoped extras ──────────────────────────────────
 lancedb = [

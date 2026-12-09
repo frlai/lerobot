@@ -54,7 +54,9 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install optional export and test dependencies
-        run: uv sync --locked --extra leapp --extra pusht --extra evaluation --extra test
+        run: uv sync --locked --extra leapp --extra pi --extra pusht --extra evaluation --extra test
+      - name: Build native tokenizer operators
+        run: uv run --no-sync leapp-build-operators tokenizer
       - name: Run export integration tests
         run: uv run --no-sync pytest tests/export -v
       - name: Qualify the pinned public checkpoint

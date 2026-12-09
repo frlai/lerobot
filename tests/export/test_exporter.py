@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import shutil
+import weakref
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -21,10 +24,12 @@ import yaml
 
 pytest.importorskip("leapp")
 
+import onnx
 from leapp import InferenceManager
 
 from lerobot.export.annotations import export_semantics
 from lerobot.export.exporter import ExportSession, discover_component, export_pipeline
+from lerobot.export.patches import ModelPatches
 from lerobot.export.runtime import LeappRunner
 from lerobot.export.state import StateBinding
 
@@ -88,11 +93,168 @@ def test_capture_failure_restores_patches_and_removes_incomplete_bundle(tmp_path
     assert export_pipeline(numerical_pipeline, [sample(1), sample(2)], tmp_path).is_file()
 
 
+def test_model_backend_parameters_reach_exported_artifact(tmp_path):
+    class Pipeline:
+        patches = ModelPatches(backend_params={"onnx": {"opset_version": 22}})
+
+        def __call__(self, observation):
+            return {"result": observation["value"] * 2}
+
+    bundle = export_pipeline(Pipeline(), [{"value": torch.ones(2)}], tmp_path)
+    model = onnx.load(bundle.parent / "policy.onnx")
+    assert next(item.version for item in model.opset_import if not item.domain) == 22
+    runner = LeappRunner(bundle)
+    torch.testing.assert_close(
+        runner.run({"value": torch.tensor([3.0, 4.0])})["result"], torch.tensor([6.0, 8.0])
+    )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_validation_context_runs_after_compile_and_keeps_strict_checks(tmp_path, monkeypatch, fail):
+    from leapp import ExportManager
+
+    events = []
+
+    @contextmanager
+    def validation_context(component, backend):
+        assert backend == "onnx"
+        assert (tmp_path / "policy" / "policy.onnx").is_file()
+        captured_node = weakref.ref(ExportManager().nodes["policy"])
+        events.append("enter")
+        try:
+            yield
+        finally:
+            assert not ExportManager().nodes
+            assert captured_node() is None
+            events.append("exit")
+
+    class Pipeline:
+        patches = ModelPatches(validation_context=validation_context)
+
+        def __call__(self, observation):
+            return {"result": observation["value"] * 2}
+
+    original = ExportManager.validate_all_models
+
+    def validate(manager, **kwargs):
+        assert kwargs == {"rtol": 1e-4, "atol": 1e-4, "strict": True}
+        assert events == ["enter"]
+        events.append("validate")
+        if fail:
+            raise RuntimeError("intentional validation failure")
+        return original(manager, **kwargs)
+
+    monkeypatch.setattr(ExportManager, "validate_all_models", validate)
+    if fail:
+        with pytest.raises(RuntimeError, match="intentional validation failure"):
+            export_pipeline(Pipeline(), [{"value": torch.ones(2)}], tmp_path)
+        assert not (tmp_path / "policy").exists()
+    else:
+        assert export_pipeline(Pipeline(), [{"value": torch.ones(2)}], tmp_path).is_file()
+    assert events == ["enter", "validate", "exit"]
+
+
+@pytest.mark.parametrize("atol, accepted", [(1e-4, False), (1e-2, True)])
+def test_explicit_tolerance_controls_strict_backend_validation(tmp_path, monkeypatch, atol, accepted):
+    from leapp import ExportManager
+
+    original = ExportManager.validate_all_models
+
+    def validate(manager, **kwargs):
+        backend = manager.nodes["policy"].export_backend
+        compiled = backend.compiled_model
+
+        def rounded_backend(*inputs):
+            outputs = compiled(*inputs)
+            if isinstance(outputs, torch.Tensor):
+                return outputs + 0.005
+            return tuple(output + 0.005 for output in outputs)
+
+        backend.compiled_model = rounded_backend
+        return original(manager, **kwargs)
+
+    monkeypatch.setattr(ExportManager, "validate_all_models", validate)
+
+    def pipeline(observation):
+        return {"result": observation["value"] * 2}
+
+    if accepted:
+        bundle = export_pipeline(pipeline, [{"value": torch.ones(2)}], tmp_path, rtol=0, atol=atol)
+        config = yaml.safe_load(bundle.read_text())["pipeline"]["configs"]["lerobot"]
+        assert config["validation"] == {"rtol": 0, "atol": atol, "strict": True}
+    else:
+        with pytest.raises(Exception, match="Model validation failed"):
+            export_pipeline(pipeline, [{"value": torch.ones(2)}], tmp_path, rtol=0, atol=atol)
+        assert not (tmp_path / "policy").exists()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_validation_failure_releases_completed_frame_buffers_before_context_exit(
+    tmp_path, monkeypatch, device
+):
+    """Real LEAPP validation exceptions must release compiled weights and reset snapshots."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    from leapp import ExportManager
+    from leapp.leapp_graph.traced_node import TracedTensorNode
+
+    observed = {}
+
+    @contextmanager
+    def validation_context(component, backend):
+        try:
+            yield
+        finally:
+            assert observed["weight"]() is None
+            assert observed["snapshot"]() is None
+
+    class Pipeline:
+        patches = ModelPatches(validation_context=validation_context)
+
+        def __call__(self, observation):
+            return {"result": observation["value"] * 2}
+
+    original = ExportManager.validate_all_models
+
+    def validate(manager, **kwargs):
+        manager.reset_nodes()
+        node = TracedTensorNode("ownership")
+        module = torch.nn.Module()
+        module.register_buffer("weight", torch.ones(8, device=device))
+        observed["weight"] = weakref.ref(module.weight)
+        node.export_backend.compiled_model = module
+        node._build_validation_examples = lambda: [(0, [], [])]
+
+        def failed(*args, **kwargs):
+            frame = inspect.currentframe()
+            while frame is not None and "initial_buffers" not in frame.f_locals:
+                frame = frame.f_back
+            assert frame is not None
+            observed["snapshot"] = weakref.ref(frame.f_locals["initial_buffers"]["weight"])
+            del frame
+            raise RuntimeError("intentional inference failure")
+
+        node._sample_mismatches = failed
+        manager.nodes["ownership"] = node
+        del module, node
+        try:
+            return original(manager, **kwargs)
+        except Exception as error:
+            observed["error"] = error
+            raise
+
+    monkeypatch.setattr(ExportManager, "validate_all_models", validate)
+    with pytest.raises(Exception, match="Model validation failed") as raised:
+        export_pipeline(Pipeline(), [{"value": torch.ones(2)}], tmp_path)
+    assert raised.value is observed["error"]
+    assert not (tmp_path / "policy").exists()
+
+
 @pytest.mark.parametrize(
     "bad_samples, message",
     [
         ([], "At least one"),
-        ([{"x": "text"}], "String inputs require"),
+        ([{"x": "text"}], "outputs must be tensors"),
         ([{"x": torch.ones(2)}, {"x": torch.ones(3)}], "description has changed"),
     ],
 )

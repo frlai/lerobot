@@ -16,12 +16,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .act import configure_config as configure_act_config
+from .pi05 import (
+    configure as configure_pi05,
+    configure_config as configure_pi05_config,
+    validation_context as validate_pi05_context,
+)
 
 if TYPE_CHECKING:
     from leapp import FunctionPatch
@@ -34,17 +39,30 @@ class ModelPatches:
     """Export-session function patches, state bindings, and reversible setup.
 
     ``configure_config`` runs only while constructing/loading the checkpoint.
-    ``configure`` runs only inside the export session. Neither may replace the
-    model's numerical algorithm or leave changes behind after its context exits.
+    ``configure`` runs inside the export session. ``validation_context`` runs
+    after successful compilation, around strict validation of the named backend.
+    Adaptations must preserve numerical code and restore their source objects.
     """
 
     functions: tuple[FunctionPatch, ...] = ()
     states: tuple[StateBinding, ...] = ()
     configure: Callable[[Any], AbstractContextManager[Any]] | None = None
     configure_config: Callable[[Any], AbstractContextManager[Any]] | None = None
+    validation_context: Callable[[Any, str], AbstractContextManager[Any]] | None = None
+    inference_inputs: Mapping[str, str] = field(default_factory=dict)
+    backend_params: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
-_MODEL_PATCHES: dict[str, ModelPatches] = {"act": ModelPatches(configure_config=configure_act_config)}
+_MODEL_PATCHES: dict[str, ModelPatches] = {
+    "act": ModelPatches(configure_config=configure_act_config),
+    "pi05": ModelPatches(
+        configure=configure_pi05,
+        configure_config=configure_pi05_config,
+        validation_context=validate_pi05_context,
+        inference_inputs={"noise": "noise"},
+        backend_params={"onnx": {"opset_version": 22}, "onnx-dynamo": {"opset_version": 22}},
+    ),
+}
 
 
 def register_model_patches(policy_type: str, patches: ModelPatches) -> None:

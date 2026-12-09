@@ -2,7 +2,7 @@
 
 The optional integration exports saved model preprocessing, native chunk inference, action decoding, and auxiliary predictions. LeRobot continues to prepare observations, play action chunks, run controllers, and step the simulator or robot. Existing model and processor implementations remain unchanged.
 
-The `leapp` extra pins develop commit `78d6093f9551452346a3c8c8ac2945d2fcaa83bc` (package version 0.8.2), including merged deferred semantics. CPU ONNX Runtime is the qualification baseline.
+The `leapp` extra pins develop commit `7f613bd6a632133a6b431a193e16aa5a5eed5223` (package version 0.9.0), including deferred semantics and native string/tokenizer tracing. CPU ONNX Runtime remains the baseline for numerical and tokenizer integration tests; the full π0.5 checkpoint uses CUDA.
 
 ## Install, discover, and export
 
@@ -26,7 +26,7 @@ uv run --no-sync lerobot-export-leapp \
 
 Discovery writes `template.json`: named input/output leaves, shapes, dtypes, container structure, and observed changing tensor state. It executes the existing component eagerly and resets it before and afterwards. State discovery requires a faithful `reset()` and representative sequential samples. It inspects tensor attributes, registered buffers, and nested tensor containers. Arbitrary Python state, hidden native caches, and unexercised paths need explicit review.
 
-The loader uses LeRobot's policy and saved processor factories, strictly loads weights, and pins processors to the same revision. `ModelComponent` calls native `predict_action_chunk()` and preserves auxiliary predictions. It follows the policy author's current-observation chunk contract instead of selecting an ACT-specific inference implementation.
+The loader uses LeRobot's policy and saved processor factories, strictly loads weights, and pins processors to the same revision. CPU selection overrides saved Torch device settings before processor construction, including checkpoints saved on CUDA. `ModelComponent` calls native `predict_action_chunk()` and preserves auxiliary predictions. It follows the policy author's current-observation chunk contract instead of selecting an ACT-specific inference implementation.
 
 The PushT convenience path samples five seeded observations. For another model, supply `--samples_path=examples.npz` with canonical model inputs. Each named array has an extra leading sample dimension, with the same sample count across arrays. Numeric values become tensors before capture. Unicode arrays become Python strings or lists of strings; pickled object arrays are rejected. Set `--fps` when the control rate is known.
 
@@ -44,7 +44,7 @@ Inputs are float32 `observation.image` of shape `[1, 3, 96, 96]`, pixels in `[0,
 
 ## Distributed input and output hooks
 
-`export_pipeline(component, samples, output_dir)` accepts a callable taking a named mapping and returning named outputs. Include every model-owned input-dependent transformation. Nested mappings, lists, tuples, tensors, NumPy arrays, and strings have reversible templates. Python numerical scalars must become tensors in their producer so dependencies stay explicit.
+`export_pipeline(component, samples, output_dir)` accepts a callable taking a named mapping and returning named tensor outputs. Include every model-owned input-dependent transformation. Nested mappings, lists, tuples, tensors, NumPy arrays, and input strings have reversible templates. Python numerical scalars must become tensors in their producer so dependencies stay explicit. LEAPP does not export string-valued outputs.
 
 Use `ExportSession` when inputs become available at different places in one model invocation:
 
@@ -72,9 +72,11 @@ result = runner.run({
 })
 ```
 
-Use the returned traced inputs. Each `sample()` is one complete model invocation. Multiple hooks feed one numerical ONNX node; outputs finalize only at sample exit. Keep controllers and playback outside that sample. Repeated captures preserve the port structure; variable tensor shapes require a declared LEAPP shape contract.
+Use the returned traced inputs. Each `sample()` is one complete model invocation. Multiple hooks feed one export node; outputs finalize only at sample exit. Keep controllers and playback outside that sample. Repeated captures preserve the port structure; variable tensor shapes require a declared LEAPP shape contract.
 
 Original dotted names remain native names: `observation.state` becomes `policy/observation.state`, and can coexist with `observation_state`. Ambiguous flattened paths fail. The native YAML is authoritative. `pipeline.configs.lerobot` holds reversible value trees, live port maps, action selection, scheduling hints, and provenance. LEAPP may prune unused inputs.
+
+`export_pipeline()` and `ExportSession` accept explicit `rtol` and `atol` validation settings; the export CLI exposes `--rtol` and `--atol`. Both default to `1e-4`. Validation remains strict against the selected limits, which are recorded in `pipeline.configs.lerobot.validation`. Choose tolerances using the output's units and downstream controller behavior. A raw action difference is not automatically a physical position error.
 
 ## Semantics and state
 
@@ -98,9 +100,52 @@ Bindings accept custom getters/setters for other storage. They create native fee
 
 Start with the native policy, saved processors, representative inputs, and `ModelComponent`. No model-specific exporter is needed when native chunk inference and its operations trace correctly. Qualify chunk postprocessing against native per-action postprocessing, including statistics and any stateful behavior.
 
-Place necessary adaptations under `lerobot/export/patches/`, registered as `ModelPatches` by existing config type. Supported adaptations are scoped LEAPP `FunctionPatch` functions, explicit state bindings, reversible export setup, and reversible checkpoint-construction settings. Preserve the numerical algorithm. ACT's construction adaptation only avoids a redundant pretrained-backbone download before strict checkpoint loading.
+Place necessary adaptations under `lerobot/export/patches/`, registered as `ModelPatches` by existing config type. Supported adaptations are scoped LEAPP `FunctionPatch` functions, explicit state bindings, reversible export setup, checkpoint-construction settings, and per-backend export parameters. `validation_context(component, backend)` can temporarily move source weights while the compiled artifact undergoes strict validation. Preserve the numerical algorithm and restore source objects. ACT's construction adaptation only avoids a redundant pretrained-backbone download before strict checkpoint loading.
 
-Language fields and structured auxiliary outputs use the shared interface. The pinned develop commit **does not contain string tracing**: text capture fails explicitly instead of freezing a prompt. A string-capable LEAPP build (PR #102) is required to qualify tokenizer/language paths. String tracing alone does not prove every VLA works: stochastic sampling, generation loops, remote services, mutable caches, and unsupported operators require further support or faithful scoped patches. Only ACT/PushT has end-to-end checkpoint qualification here.
+Language fields and structured auxiliary outputs use the shared interface. Raw task strings are traced through supported cleanup, prompt construction, Hugging Face fast tokenization, and numerical model operations. Lists of task strings become individual named ports, such as `task[0]`. The native YAML represents a string as `kind: string` on a bounded packed UTF-8 tensor; `LeappRunner` accepts ordinary Python strings and validates their byte capacity. Runtime replay does not import Python tokenizers or Transformers.
+
+String tracing alone does not establish that every VLA works. Dynamic generation loops, remote services, mutable caches, and unsupported operators need separate qualification. In particular, π0.5's native state-to-text path cannot be traced by simply adding a string input: NumPy digitization followed by Python decimal formatting would freeze the state. Its scoped export adapter reproduces the original 256-bin digitization and decimal text using Torch operations, preserving the original prompt and tokenizer. Boundary tests and independently varied state/task inputs check this dependency. The adapter uses a small private packed-string bridge isolated behind the immutable LEAPP pin.
+
+## π0.5 and LIBERO
+
+Install the native policy/simulator extras and build LEAPP's tokenizer operators in the same Python environment:
+
+```bash
+uv sync --locked --extra leapp --extra pi --extra libero --extra evaluation --extra test
+uv run --no-sync leapp-build-operators tokenizer
+uv run --no-sync leapp-build-operators tokenizer --status
+
+MUJOCO_GL=egl NVIDIA_TF32_OVERRIDE=0 uv run --no-sync \
+  python examples/leapp/qualify_pi05.py \
+  --output-dir=outputs/qualification/pi05 \
+  --backend=pt2 \
+  --device=cuda \
+  --n-episodes=2
+```
+
+The native operator build requires Linux, Rust 1.88 or newer, Cargo, and a C++20 compiler. Its libraries must be built or supplied on the deployment machine as well. Set `LEAPP_OPERATOR_BUILD_DIR` to choose their build location. The full BF16 checkpoint uses CUDA and the native Torch `pt2` backend. During strict validation, the source policy temporarily moves to CPU; captured processor transitions and export graphs are released before restoring it. This preserves validation while fitting the 24 GB test GPU.
+
+ONNX Runtime 1.23 or newer is required for native tokenizer replay. The π0.5 patch selects ONNX opset 22 for BF16 convolution, but the complete BF16 model has not passed strict ONNX numerical validation. Its CPU provider also lacks required BF16 kernels. Keep `rtol=1e-4`, `atol=1e-4`; successful graph generation alone does not qualify deployment. Headless simulation requires a working renderer; systems without suitable EGL support can use `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa` with an installed OSMesa library.
+
+The harness pins `lerobot/pi05_libero_finetuned_v044` at `7152f13e34c6c115d808aea0e5d08aca74eac14b`, retains its saved statistics, and uses the original `google/paligemma-3b-pt-224` tokenizer at `35e4f46485b4d07967e7e9935bc3786aad50687c`. Accept Google's model license and grant your Hugging Face account access before running it. It collects real LIBERO camera/state/task observations, verifies native inference, captures the complete model component, checks fresh inputs, and runs complete native/exported episodes through LeRobot's existing `PolicyRunner` and `ActionQueue`. Videos and stage-aware `report.json` results are saved. `--collect-only` checks the simulator independently; it does not qualify export.
+
+π0.5 also requires explicit `noise`, a float32 `[batch, chunk_size, max_action_dim]` input. This forwards to the native `predict_action_chunk(noise=...)` keyword, keeping diffusion randomness live and allowing native/exported predictions to use identical samples. The harness samples seeded noise on the host at each chunk refill; callers must supply this model input too. The patch registry's `inference_inputs` mapping supports other native inference keyword inputs without rewriting the generic exporter. Missing required inputs fail clearly.
+
+All ten denoising steps and the saved chunk horizon are retained. The export-only construction adapter disables nested `torch.compile` while loading, then restores the configuration. A scoped compiler adapter groups identical autocast scopes for these immutable inference weights and pauses string observation while the completed numerical graph is normalized. During capture, equivalent numeric zero padding replaces `Conv2d(padding="valid")`: the pinned PyTorch decomposition otherwise loses its BF16 autocast casts. Original methods, padding, and compiler hooks are restored after success or failure. Fresh replay varies task text, state, images, and noise independently. A report becomes `qualified: true` only after numerical replay and the complete native/exported episode pair finish.
+
+On an RTX 4090 with 24 GB memory, the complete PT2 export passed five captured samples and twenty unseen inputs at `rtol=1e-4`, `atol=1e-4`, with maximum absolute action error **0**. Native and exported policies both completed `libero_spatial` task 0 successfully on seeds 0 and 1 in matching **72- and 79-step** episodes, each with reward **1.0** and two chunk refills. Shared-observation predictions and the intervening episode reset passed. Coverage is limited to this checkpoint and one LIBERO task. Relocated replay of all five captured inputs matched bitwise in an offline process with original policy, processor, Transformers, and tokenizer imports blocked; input/output ownership survived reset.
+
+To repeat that independent deployment check after qualification:
+
+```bash
+NVIDIA_TF32_OVERRIDE=0 uv run --no-sync python examples/leapp/replay_bundle.py \
+  --bundle=outputs/qualification/pi05/export/policy/policy.yaml \
+  --captures=outputs/qualification/pi05/capture_inputs.pt \
+  --references=outputs/qualification/pi05/native_capture_actions.pt \
+  --output-dir=outputs/qualification/pi05-relocated
+```
+
+ONNX diagnostics retained the original model and tokenizer without linear/kernel compatibility patches. With LEAPP's default BASIC optimization, one gripper command changed sign (raw maximum error `1.85914`), so this backend is not qualified for this checkpoint. Disabling ORT optimizations in a diagnostic process reduced the raw maximum to `0.02517`. Across 250 predicted actions, controller translation-goal error had maximum L2 **0.3644 mm**, maximum L1 **0.5959 mm**, and RMS L2 **0.1394 mm**; rotation-goal error was at most **0.0535°**, with **0/250** gripper-sign disagreements. The sum of per-command translation-error norms reached **7.776 mm** over a 50-action chunk. These command-goal diagnostics do not establish physical tracking error or a 0.5 mm accumulated trajectory budget. The installed [OSC_POSE controller](https://github.com/ARISE-Initiative/robosuite/blob/v1.4.0/robosuite/controllers/config/osc_pose.json) scales clipped translation commands by 50 mm/unit and rotation by 0.5 rad/unit; the [Panda gripper](https://github.com/ARISE-Initiative/robosuite/blob/v1.4.0/robosuite/models/grippers/panda_gripper.py) uses sign. No runtime optimization override or linear/kernel patch was added to the integration. The qualified PT2 run needed no tolerance relaxation.
 
 ## Deploy with LeRobot
 
@@ -114,7 +159,7 @@ uv run --no-sync lerobot-eval-leapp \
 
 Standalone `LeappRunner.run(inputs)` reconstructs all outputs. `predict_action_chunk(inputs)` selects the decoded action output. They use native `InferenceManager`, return owned storage, and need no original policy or processor implementation.
 
-For the normal rollout stack, `runner.as_policy(original_config)` supplies an inference-only adapter. Use identity processor pipelines around it: saved model processing is already in the artifact. Existing LeRobot `PolicyRunner` then handles its normal scheduling and action queue; downstream controllers stay unchanged.
+For the normal rollout stack, `runner.as_policy(original_config)` supplies an inference-only adapter. Use `make_identity_processors()` from `lerobot.export.runtime` around it: saved model processing is already in the artifact, and auxiliary inputs such as diffusion noise must cross the host boundary unchanged. Existing LeRobot `PolicyRunner` then handles its normal scheduling and action queue; downstream controllers stay unchanged.
 
 `LeappRunner.select_action()` remains a Python queue convenience for simple callers, including the PushT evaluator. That queue is never serialized. `invalidate_actions()` discards queued actions when conditioning changes without resetting model memory; `reset()` starts an episode and resets both. Observations and previously returned tensors retain their values after reset. Schema-1 bundles remain readable.
 
@@ -132,7 +177,7 @@ The harness loads the pinned checkpoint, validates five capture observations, co
 
 Native/exported rollouts use fifty complete episodes, seeds `0–49`. `report.json` records software/checkpoint provenance, numerical errors, rewards, and success. Numerical parity and task performance are separate: this checkpoint's prior native baseline had zero successes. Export fidelity does not establish task competence or a speedup.
 
-The canonical model-component export passed all 573 numerical comparisons with LEAPP develop `78d6093`, PyTorch 2.15.0, ONNX Script 0.7.1, and ONNX Runtime 1.31.1. Maximum absolute error was `0.000717164` in PushT coordinates, within the relative/absolute tolerances above. All nine in-place ResNet ReLUs remained enabled. Relocated replay and caller-buffer ownership checks passed.
+The canonical model-component export passed all 573 numerical comparisons with LEAPP develop `7f613bd6` (0.9.0), PyTorch 2.15.0, ONNX Script 0.7.1, and ONNX Runtime 1.31.1, with CUDA hidden for the entire qualification process. Maximum absolute error was `0.000717164` in PushT coordinates, within the relative/absolute tolerances above. All nine in-place ResNet ReLUs remained enabled. Relocated replay and caller-buffer ownership checks passed.
 
 | Metric, seeds 0–49  |      Native |    Exported |
 | ------------------- | ----------: | ----------: |

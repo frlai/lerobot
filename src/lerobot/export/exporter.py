@@ -14,13 +14,15 @@
 
 """Model-component capture with distributed IO boundaries and native LEAPP metadata."""
 
-import importlib.util
+import gc
+import math
 import re
 import shutil
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
+from traceback import clear_frames
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -85,9 +87,14 @@ class ExportSession:
         config: Mapping[str, Any] | None = None,
         max_cached_io: int = 5,
         states: Iterable[StateBinding] = (),
+        rtol: float = 1e-4,
+        atol: float = 1e-4,
     ) -> None:
         """Configure one model graph and its optional state/patch declarations."""
         self.name, self.backend, self.component = name, backend, component
+        if any(not math.isfinite(value) or value < 0 for value in (rtol, atol)):
+            raise ValueError("Validation tolerances must be finite and nonnegative")
+        self.rtol, self.atol = float(rtol), float(atol)
         self.bundle_path = Path(output_dir).resolve() / name / f"{name}.yaml"
         self.config = deepcopy(dict(config or {}))
         self.max_cached_io = max_cached_io
@@ -202,11 +209,8 @@ class ExportSession:
         if not isinstance(values, Mapping) or not values:
             raise ValueError("Model inputs must be a nonempty named mapping")
         flat, tree = flatten_values(values)
-        if (
-            any(isinstance(value, str) for value in flat.values())
-            and importlib.util.find_spec("leapp.backends.string") is None
-        ):
-            raise RuntimeError("String inputs require a LEAPP build with string tracing (PR #102)")
+        if any(isinstance(value, str) for value in flat.values()) and not hasattr(leapp, "string"):
+            raise RuntimeError("String inputs require LEAPP 0.9 or newer with string tracing")
         if set(flat) & self._input_values.keys():
             raise ValueError(
                 "Input ports must be registered once per sample; use distinct names for distinct reads"
@@ -228,11 +232,8 @@ class ExportSession:
         if not isinstance(values, Mapping) or not values:
             raise ValueError("Model outputs must be a nonempty named mapping")
         flat, tree = flatten_values(values)
-        if (
-            any(isinstance(value, str) for value in flat.values())
-            and importlib.util.find_spec("leapp.backends.string") is None
-        ):
-            raise RuntimeError("String outputs require a LEAPP build with string tracing (PR #102)")
+        if any(isinstance(value, str) for value in flat.values()):
+            raise TypeError("LEAPP model outputs must be tensors; string inputs may feed tokenization")
         if self._pending_outputs.keys() & flat.keys():
             raise ValueError("Output ports must be unique within a sample")
         self._set_semantics("outputs", semantic_descriptions(self.component, "outputs", flat))
@@ -263,16 +264,42 @@ class ExportSession:
                 "schema_version": 2,
                 "input_tree": self._input_tree,
                 "output_tree": self._output_tree,
+                "validation": {"rtol": self.rtol, "atol": self.atol, "strict": True},
             }
             metadata.setdefault("provenance", {})["leapp_version"] = leapp.__version__
+            backend_params = getattr(self._patches, "backend_params", {}).get(self.backend, {})
+            if backend_params:
+                # String capture currently rejects backend options at its IO
+                # boundary. Configure the completed node before compilation.
+                leapp.ExportManager().nodes[self.name].setup_backend(self.backend, dict(backend_params))
             leapp.compile_graph(
                 visualize=False,
-                validate=True,
-                strict=True,
-                rtol=1e-4,
-                atol=1e-4,
+                validate=False,
                 graph_configs=leapp.GraphConfigs(extra={"lerobot": metadata}),
             )
+            # Runtime validation loads its own model. Release unused compiler
+            # allocations first so both copies fit alongside the native policy.
+            if torch.cuda.is_initialized():
+                gc.collect()
+                torch.cuda.empty_cache()
+            validation_context = getattr(self._patches, "validation_context", None)
+            with validation_context(self.component, self.backend) if validation_context else nullcontext():
+                try:
+                    leapp.ExportManager().validate_all_models(rtol=self.rtol, atol=self.atol, strict=True)
+                except BaseException as error:
+                    # Completed validator frames can retain its cloned weight
+                    # snapshots. Keep traceback locations, release their locals.
+                    clear_frames(error.__traceback__)
+                    raise
+                finally:
+                    # Saved YAML owns the remaining port metadata. Release raw
+                    # capture and compiled weights before restoring source VRAM.
+                    self._pending_outputs.clear()
+                    self._input_values.clear()
+                    leapp.ExportManager().reset_nodes()
+                    gc.collect()
+                    if torch.cuda.is_initialized():
+                        torch.cuda.empty_cache()
             description = yaml.safe_load(self.bundle_path.read_text())
             # LEAPP owns pruning, variable shapes, and its public port names.
             for direction in ("input", "output"):
@@ -286,9 +313,17 @@ class ExportSession:
             self._remove_incomplete()
             raise
         finally:
-            self._restore()
-            if exc_type is not None:
-                self._remove_incomplete()
+            try:
+                self._restore()
+            finally:
+                self._pending_outputs.clear()
+                self._input_values.clear()
+                leapp.ExportManager().reset_nodes()
+                if torch.cuda.is_initialized():
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                if exc_type is not None:
+                    self._remove_incomplete()
 
 
 def export_pipeline(
@@ -300,6 +335,8 @@ def export_pipeline(
     backend: str = "onnx",
     config: Mapping[str, Any] | None = None,
     states: Iterable[StateBinding] = (),
+    rtol: float = 1e-4,
+    atol: float = 1e-4,
 ) -> Path:
     """Export a whole model component; use ExportSession for distributed input/output hooks."""
     batches = list(samples)
@@ -318,6 +355,8 @@ def export_pipeline(
         config=deployment,
         max_cached_io=len(batches),
         states=states,
+        rtol=rtol,
+        atol=atol,
     )
     with session:
         for batch in batches:

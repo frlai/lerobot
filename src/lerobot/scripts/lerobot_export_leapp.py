@@ -47,6 +47,8 @@ class LeappExportConfig:
     device: str = "cpu"
     fps: float | None = None
     backend: str = "onnx"
+    rtol: float = 1e-4
+    atol: float = 1e-4
     discover_only: bool = False
 
     def __post_init__(self) -> None:
@@ -99,7 +101,10 @@ def export_main(cfg: LeappExportConfig) -> Path:
             # Observation preparation remains LeRobot-owned, outside the exported model component.
             samples = [prepare_canonical_observation(env.reset(seed=seed)[0]) for seed in range(5)]
             component.semantics = discover_semantics(
-                component.policy, component.preprocessor, features=env.descriptor.features, fps=fps
+                component.policy,
+                component.preprocessor,
+                features=(*env.descriptor.features, env.descriptor.action_feature),
+                fps=fps,
             )
             component.provenance["environment_semantics"] = env.descriptor.semantics
         finally:
@@ -110,7 +115,9 @@ def export_main(cfg: LeappExportConfig) -> Path:
         template = cfg.output_dir / "template.json"
         template.write_text(json.dumps(report, indent=2) + "\n")
         return template
-    return export_pipeline(component, samples, cfg.output_dir, backend=cfg.backend)
+    return export_pipeline(
+        component, samples, cfg.output_dir, backend=cfg.backend, rtol=cfg.rtol, atol=cfg.atol
+    )
 
 
 def main() -> None:

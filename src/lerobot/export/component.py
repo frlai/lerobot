@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub.errors import EntryNotFoundError
 
 from lerobot.configs import PreTrainedConfig
 from lerobot.policies.chunk import ExecutionMode
@@ -37,6 +38,7 @@ from lerobot.processor import (
     transition_to_policy_action,
     transition_to_prediction,
 )
+from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
 
 from .annotations import discover_semantics
 from .patches import ModelPatches, get_model_patches
@@ -78,6 +80,7 @@ class ModelComponent:
         self.prepare = prepare
         self.provenance = dict(provenance or {})
         self.patches = patches if patches is not None else get_model_patches(policy.config.type)
+        self.inference_inputs = dict(self.patches.inference_inputs)
         self.export_config: dict[str, Any] = {
             "action_output": "action_chunk",
             "n_action_steps": self.chunk_spec.execution_steps,
@@ -88,6 +91,8 @@ class ModelComponent:
         if fps is not None:
             self.export_config["control_fps"] = fps
         self.semantics = discover_semantics(policy, preprocessor, fps=fps)
+        if self.inference_inputs:
+            self.export_config["inference_inputs"] = self.inference_inputs
 
     @property
     def _leapp_deployment(self) -> dict[str, Any]:
@@ -102,9 +107,15 @@ class ModelComponent:
     @torch.no_grad()
     def __call__(self, observations: dict[str, Any]) -> dict[str, Any]:
         """Run the existing native inference path and preserve auxiliary predictions."""
-        inputs = self.prepare(observations) if self.prepare is not None else observations
+        inputs = dict(self.prepare(observations) if self.prepare is not None else observations)
+        missing = set(self.inference_inputs.values()) - inputs.keys()
+        if missing:
+            raise ValueError(f"Model inference requires external inputs: {sorted(missing)}")
+        inference_kwargs = {name: inputs[key] for name, key in self.inference_inputs.items()}
+        for key in set(self.inference_inputs.values()):
+            inputs.pop(key)
         batch = self.preprocessor(inputs)
-        transition = policy_output_to_transition(self.policy.predict_action_chunk(batch))
+        transition = policy_output_to_transition(self.policy.predict_action_chunk(batch, **inference_kwargs))
         actions = transition_to_policy_action(transition)
         if actions.ndim != 3 or actions.shape[1] != self.chunk_spec.prediction_steps:
             raise ValueError(
@@ -153,10 +164,21 @@ def load_model_component(
         policy = get_policy_class(config.type).from_pretrained(
             source, config=config, revision=resolved_revision, strict=True
         )
+    cpu = torch.device(device).type == "cpu"
     preprocessor, postprocessor = make_pre_post_processors(
         config,
         pretrained_path=source,
         pretrained_revision=resolved_revision,
+        preprocessor_overrides=_cpu_processor_overrides(
+            source, f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json", resolved_revision
+        )
+        if cpu
+        else None,
+        postprocessor_overrides=_cpu_processor_overrides(
+            source, f"{POLICY_POSTPROCESSOR_DEFAULT_NAME}.json", resolved_revision
+        )
+        if cpu
+        else None,
     )
     for step in preprocessor.steps:
         if isinstance(step, DeviceProcessorStep):
@@ -170,3 +192,29 @@ def load_model_component(
         provenance={"checkpoint": source, "checkpoint_revision": resolved_revision},
         patches=patches,
     )
+
+
+def _cpu_processor_overrides(source: str, filename: str, revision: str | None) -> dict[str, Any] | None:
+    """Override saved Torch devices before processor constructors can initialize CUDA."""
+    if Path(source).is_dir():
+        path = Path(source) / filename
+        if not path.is_file():
+            return None  # A policy-specific factory may own other processor files.
+    else:
+        try:
+            path = Path(hf_hub_download(source, filename=filename, revision=revision))
+        except EntryNotFoundError:
+            return None
+    saved, _ = PolicyProcessorPipeline._load_config(str(path), filename, {})
+    overrides = {}
+    for step in saved["steps"]:
+        saved_device = step.get("config", {}).get("device")
+        if not isinstance(saved_device, str):
+            continue
+        try:
+            torch.device(saved_device)
+        except (RuntimeError, ValueError):
+            continue
+        key = step.get("registry_name") or step["class"].rsplit(".", 1)[-1]
+        overrides[key] = {"device": "cpu"}
+    return overrides or None

@@ -28,7 +28,7 @@ pytest.importorskip("leapp")
 
 from lerobot.export.annotations import export_semantics
 from lerobot.export.exporter import export_pipeline
-from lerobot.export.runtime import LeappRunner
+from lerobot.export.runtime import LeappRunner, make_identity_processors
 from lerobot.export.state import StateBinding
 
 
@@ -73,6 +73,20 @@ def test_runtime_owns_inputs_and_returned_outputs(bundle, as_numpy):
     torch.testing.assert_close(source, torch.full_like(source, 7.0))
     torch.testing.assert_close(chunk, expected_chunk)
     torch.testing.assert_close(action, expected_action)
+
+
+def test_reset_outside_inference_mode_preserves_caller_buffers_and_results(bundle):
+    runner = LeappRunner(bundle)
+    source = torch.full((1, 2), 7.0)
+    with torch.inference_mode():
+        chunk = runner.predict_action_chunk({"observation.state": source})
+        action = runner.select_action({"observation.state": source})
+        expected_chunk, expected_action = chunk.clone(), action.clone()
+    runner.reset()
+    torch.testing.assert_close(source, torch.full_like(source, 7.0))
+    torch.testing.assert_close(chunk, expected_chunk)
+    torch.testing.assert_close(action, expected_action)
+    torch.testing.assert_close(runner.select_action(observation(20.0)), torch.full((1, 2), 21.0))
 
 
 @pytest.mark.parametrize(
@@ -295,6 +309,76 @@ def test_native_policy_runner_and_queue_accept_exported_model_component(tmp_path
     exported_runner.reset()
 
 
+def test_identity_processors_preserve_noise_through_policy_runner_and_queue(tmp_path):
+    from lerobot.configs.types import FeatureType, PolicyFeature
+    from lerobot.export.component import ModelComponent
+    from lerobot.inference import ExecutionMode, FeatureSpec, ObservationSnapshot, PolicyRunner
+    from lerobot.policies.rtc.action_queue import ActionQueue
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+    from tests.inference.policy_helpers import ConformingPolicy, tiny_config
+
+    class SourcePolicy(ConformingPolicy):
+        name = "export_noise_source"
+
+        def supports_text_generation(self):
+            return False
+
+        def supports_rtc(self):
+            return False
+
+        def predict_action_chunk(self, batch, **kwargs):
+            return batch["observation.state"][:, None, :] + batch["noise"]
+
+    config = tiny_config()
+    config.input_features["noise"] = PolicyFeature(type=FeatureType.STATE, shape=(8, 3))
+    source = SourcePolicy(config)
+    component = ModelComponent(source, *make_identity_processors())
+    samples = [
+        {
+            "observation.state": torch.full((1, 3), float(value)),
+            "noise": torch.arange(24, dtype=torch.float32).reshape(1, 8, 3) * value,
+        }
+        for value in (1, 2, 3)
+    ]
+    artifact = LeappRunner(export_pipeline(component, samples, tmp_path))
+    features = tuple(
+        FeatureSpec(key, feature.shape, "float32", semantics="test model input")
+        for key, feature in config.input_features.items()
+    )
+    runners = [
+        PolicyRunner(
+            policy,
+            *make_identity_processors(),
+            action_interval=1 / 30,
+            features=features,
+            action_feature=FeatureSpec("action", (3,), "float32", semantics="test actions"),
+            modes=(ExecutionMode.CHUNK,),
+        )
+        for policy in (source, artifact.as_policy(config))
+    ]
+    for value in (1, 5, -2):
+        noise = np.arange(24, dtype=np.float32).reshape(8, 3) * value
+        snapshot = ObservationSnapshot(
+            {
+                "observation.state": np.full(3, value, dtype=np.float32),
+                "observation.environment_state": np.zeros(3, dtype=np.float32),
+                "noise": noise,
+            },
+            capture_time=10.0,
+            task="same host task",
+        )
+        expected = torch.from_numpy(noise[:3] + value)
+        for runner in runners:
+            chunk = runner.predict(snapshot)
+            assert chunk.execution_steps == 3
+            torch.testing.assert_close(chunk.canonical_actions, expected)
+            queue = ActionQueue(RTCConfig(enabled=False))
+            queue.merge(chunk.canonical_actions, chunk.canonical_actions, 0, task=snapshot.task)
+            torch.testing.assert_close(torch.stack([queue.get() for _ in range(3)]), expected)
+            assert queue.get() is None
+            runner.reset()
+
+
 def test_pusht_observation_component_prepares_new_and_legacy_model_inputs():
     from lerobot.scripts.lerobot_eval_leapp import pusht_observation
 
@@ -305,36 +389,3 @@ def test_pusht_observation_component_prepares_new_and_legacy_model_inputs():
     assert raw["observation.image"].dtype == np.uint8
     torch.testing.assert_close(canonical["observation.image"], torch.full((1, 3, 4, 5), 128 / 255))
     torch.testing.assert_close(canonical["observation.state"], torch.tensor([[2.0, 3.0]]))
-
-
-def test_future_string_runtime_receives_each_callers_live_value(monkeypatch, tmp_path):
-    # The pinned LEAPP build cannot capture strings. This consumer-side contract
-    # test ensures a future string backend receives live values without tokenization.
-    import lerobot.export.runtime as runtime_module
-
-    class StringManager:
-        def __init__(self, path):
-            self.inputs, self.outputs = ["policy/task"], ["policy/answer"]
-            self.models = {"policy": {"inputs": [{"name": "task", "dtype": "string"}]}}
-            self.pipeline = {
-                "configs": {
-                    "lerobot": {
-                        "schema_version": 2,
-                        "input_ports": {"task": "policy/task"},
-                        "output_ports": {"answer": "policy/answer"},
-                        "input_tree": {"kind": "dict", "items": {"task": {"kind": "leaf", "port": "task"}}},
-                        "output_tree": {
-                            "kind": "dict",
-                            "items": {"answer": {"kind": "leaf", "port": "answer"}},
-                        },
-                    }
-                }
-            }
-
-        def run_policy(self, inputs):
-            return {"policy/answer": inputs["policy/task"].upper()}
-
-    monkeypatch.setattr(runtime_module, "InferenceManager", StringManager)
-    runner = LeappRunner(tmp_path / "future.yaml")
-    assert runner.run({"task": "first"}) == {"answer": "FIRST"}
-    assert runner.run({"task": "second"}) == {"answer": "SECOND"}
