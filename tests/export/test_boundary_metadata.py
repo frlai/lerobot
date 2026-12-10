@@ -184,3 +184,17 @@ def test_canonical_metadata_uses_native_descriptors_and_preserves_source_fields(
     assert by_name["observation.images.front"]["lerobot"]["layout"] == "BCHW"
     assert by_name["observation.state"]["lerobot"]["semantics"] == "recorded-state-v1"
     assert by_name["task[0]"]["kind"] == "string"
+
+
+def test_environment_config_tuples_round_trip_without_python_yaml_tags():
+    import yaml
+
+    pytest.importorskip("leapp")
+    context = canonical_context()
+    context["descriptor"].config["names"] = ("x", "y")
+    metadata = resolve_canonical_semantics(context)
+    descriptions = semantic_descriptions(SimpleNamespace(semantics=metadata), "inputs")
+    serialized = yaml.dump(descriptions[0].to_dict()["lerobot"]["environment"])
+    restored = yaml.safe_load(serialized)
+    assert restored["config"]["names"] == ["x", "y"]
+    assert context["descriptor"].config["names"] == ("x", "y")

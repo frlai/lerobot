@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -282,6 +283,9 @@ def resolve_canonical_semantics(context: Mapping[str, Any]) -> dict[str, dict[st
         if descriptor is not None
         else {}
     )
+    # Environment configs use JSON-compatible values, including Python tuples.
+    # Normalize containers before LEAPP writes YAML so no Python tags escape.
+    environment = json.loads(json.dumps(environment))
 
     def source_fields(feature: Any) -> dict[str, Any]:
         fields: dict[str, Any] = {}

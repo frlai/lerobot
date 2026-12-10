@@ -125,6 +125,7 @@ class ExportSession:
         self._patches = patches
         self._stack = ExitStack()
         self._sample_active = False
+        self._sample_finalized = False
         self._sample_count = 0
         self._input_tree: dict[str, Any] | None = None
         self._output_tree: dict[str, Any] | None = None
@@ -209,6 +210,7 @@ class ExportSession:
         if self._sample_active:
             raise RuntimeError("Capture samples cannot be nested")
         self._sample_active = True
+        self._sample_finalized = False
         self._pending_outputs, self._input_values = {}, {}
         self._input_items, self._output_items = {}, {}
         try:
@@ -217,20 +219,28 @@ class ExportSession:
                 traced = leapp.annotate.state_tensors(self.name, {binding.name: value})
                 binding.setter(traced.clone())
             yield self
-            if not self._pending_outputs:
-                raise ValueError("A model sample must publish at least one output")
-            input_tree = {"kind": "dict", "items": self._input_items}
-            output_tree = {"kind": "dict", "items": self._output_items}
-            if self._input_tree is None:
-                self._input_tree, self._output_tree = input_tree, output_tree
-            elif input_tree != self._input_tree or output_tree != self._output_tree:
-                raise ValueError("Model IO structure changed across capture samples")
-            for binding in self.states:
-                binding.setter(leapp.annotate.update_state(self.name, {binding.name: binding.getter()}))
-            leapp.annotate.output_tensors(self.name, self._pending_outputs, export_with=self.backend)
-            self._sample_count += 1
+            if not self._sample_finalized:
+                self._finalize_sample()
         finally:
             self._sample_active = False
+
+    def _finalize_sample(self) -> None:
+        """Close a known numerical boundary before returning to native host bookkeeping."""
+        if not self._sample_active or self._sample_finalized:
+            raise RuntimeError("No unfinished capture sample")
+        if not self._pending_outputs:
+            raise ValueError("A model sample must publish at least one output")
+        input_tree = {"kind": "dict", "items": self._input_items}
+        output_tree = {"kind": "dict", "items": self._output_items}
+        if self._input_tree is None:
+            self._input_tree, self._output_tree = input_tree, output_tree
+        elif input_tree != self._input_tree or output_tree != self._output_tree:
+            raise ValueError("Model IO structure changed across capture samples")
+        for binding in self.states:
+            binding.setter(leapp.annotate.update_state(self.name, {binding.name: binding.getter()}))
+        leapp.annotate.output_tensors(self.name, self._pending_outputs, export_with=self.backend)
+        self._sample_count += 1
+        self._sample_finalized = True
 
     def inputs(self, values: Mapping[str, Any]) -> dict[str, Any]:
         """Register another group of inputs at its actual model boundary."""

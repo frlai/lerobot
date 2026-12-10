@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .act import configure_config as configure_act_config
+from .groot import configure as configure_groot, make_function_patches as groot_function_patches
 from .pi05 import (
     configure as configure_pi05,
     configure_config as configure_pi05_config,
@@ -60,6 +61,7 @@ class ModelPatches:
 
 _MODEL_PATCHES: dict[str, ModelPatches] = {
     "act": ModelPatches(configure_config=configure_act_config),
+    "groot": ModelPatches(functions=groot_function_patches, configure=configure_groot),
     "pi05": ModelPatches(
         functions=pi05_function_patches,
         configure=configure_pi05,

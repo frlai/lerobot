@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
-from ._compiler import pi05_compiler_compatibility
+from ._compiler import immutable_inference_compiler_compatibility
 from ._processors import clear_processor_transitions, processor_cache_context
 
 if TYPE_CHECKING:
@@ -214,5 +214,5 @@ def configure(component: Any) -> Iterator[None]:
     if not callable(getattr(TracedString, "from_packed", None)) or not hasattr(ACTIVE, "get"):
         raise RuntimeError("pi0.5 export requires the pinned LEAPP packed-string capture API")
     _state_encoder()  # Build constant lookup tables before LEAPP installs tracing patches.
-    with pi05_compiler_compatibility(), processor_cache_context(component):
+    with immutable_inference_compiler_compatibility(), processor_cache_context(component):
         yield

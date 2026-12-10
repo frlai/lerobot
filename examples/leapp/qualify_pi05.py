@@ -239,7 +239,17 @@ def relocated_replay(bundle, output_dir, rtol, atol, *, source_policy=None):
     return json.loads((output_dir / "relocated" / "report.json").read_text())
 
 
-def play_episode(host, config, suite, task_id, seed, video_path, *, shadow=None):
+def play_episode(
+    host,
+    config,
+    suite,
+    task_id,
+    seed,
+    video_path,
+    *,
+    shadow=None,
+    input_names=None,
+):
     """Run until native termination/truncation, using the existing LeRobot action queue."""
     env = make_libero_env(suite, task_id)
     queue = ActionQueue(RTCConfig(enabled=False))
@@ -255,14 +265,20 @@ def play_episode(host, config, suite, task_id, seed, video_path, *, shadow=None)
             if queue.empty():
                 noise_seed = 1_000_000 + seed * 1000 + refills
                 torch.manual_seed(noise_seed)
-                features = {key: value[0] for key, value in raw.items()}
+                names = input_names or {}
+                features = {names.get(key, key): value[0] for key, value in raw.items()}
                 # The native policy samples internally. Only the source-free
                 # artifact receives a draw at its explicit external noise port.
-                if any(
-                    feature.name == "noise"
-                    for feature in getattr(getattr(host, "capabilities", None), "features", ())
-                ):
-                    noise = sample_noise((1, config.chunk_size, config.max_action_dim), config.device)
+                noise_feature = next(
+                    (
+                        feature
+                        for feature in getattr(getattr(host, "capabilities", None), "features", ())
+                        if feature.name == "noise"
+                    ),
+                    None,
+                )
+                if noise_feature is not None:
+                    noise = sample_noise((1, *noise_feature.shape), config.device)
                     features["noise"] = noise[0].cpu().numpy()
                 snapshot = ObservationSnapshot(
                     features,

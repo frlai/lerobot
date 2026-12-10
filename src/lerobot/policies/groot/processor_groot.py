@@ -1342,6 +1342,10 @@ def _build_n1_7_processor(model_name: str = GROOT_N1_7_BACKBONE_MODEL) -> Proces
     return proc
 
 
+def _encode_n1_7_vlm(processor: ProcessorMixin, **kwargs: Any) -> Any:
+    return processor(**kwargs)
+
+
 def _transform_n1_7_image_for_vlm_albumentations(
     image: np.ndarray,
     *,
@@ -2156,7 +2160,7 @@ class GrootN17VLMEncodeStep(ProcessorStep):
         }
         if target_device is not None:
             proc_kwargs["device"] = str(target_device)
-        encoded = self.proc(**proc_kwargs)
+        encoded = _encode_n1_7_vlm(self.proc, **proc_kwargs)
         for key, value in encoded.items():
             comp[key] = value
         obs.pop("video", None)

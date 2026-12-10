@@ -98,7 +98,7 @@ dependencies = [
 
 # Full numerical pipeline export and bundle replay; not needed by normal policies.
 leapp = [
-    "leapp @ git+https://github.com/nvidia-isaac/leapp.git@7f613bd6a632133a6b431a193e16aa5a5eed5223",
+    "leapp @ git+https://github.com/frlai/leapp.git@f8c8edf461033b116b86bf39ebd6fc595ba4fbfe",
     "onnxruntime>=1.23",  # Native tokenizer runtime API.
 ]
 

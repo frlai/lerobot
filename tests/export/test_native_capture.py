@@ -38,6 +38,24 @@ from lerobot.inference import FeatureSpec, ObservationSnapshot, PolicyRunner
 from lerobot.processor import make_default_pre_post_processors
 
 
+def test_numerical_output_closes_capture_before_native_host_dimension_checks(tmp_path):
+    from tests.inference.policy_helpers import ConformingPolicy, observation, runner_for, tiny_config
+
+    class DataDependentPolicy(ConformingPolicy):
+        def predict_action_chunk(self, batch, **kwargs):
+            count = torch.nonzero(batch["observation.state"] > 0).float().sum()
+            return torch.ones((1, 8, 3)) + count
+
+    host = runner_for(DataDependentPolicy(tiny_config()))
+    samples = [observation(1.0), observation(-1.0)]
+    bundle = export_pipeline(host.predict, samples, tmp_path)
+    assert type(host.capabilities.model_action_dim) is int
+    deployed = LeappRunner(bundle)
+    with record_inference(host) as record:
+        host.predict(observation(0.5))
+    torch.testing.assert_close(deployed.run(record.inputs)["action_chunk"], record.outputs["action_chunk"])
+
+
 @pytest.mark.parametrize("normal_callback", ["bound", "samples", "zero_argument", "failure"])
 def test_original_runner_full_chunk_and_auxiliary_predictions(tmp_path, monkeypatch, normal_callback):
     config = TinyModelConfig(

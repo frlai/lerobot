@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pinned compiler adaptations for the immutable pi0.5 inference graph only."""
+"""Pinned compiler adaptations for immutable pi0.5 and GR00T inference graphs."""
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -23,11 +23,11 @@ import torch.fx as fx
 
 
 @contextmanager
-def pi05_compiler_compatibility() -> Iterator[None]:
+def immutable_inference_compiler_compatibility() -> Iterator[None]:
     """Group equivalent autocast scopes and pause string observation during numeric replay.
 
     Grouping preserves each operation's recorded CPU/CUDA scope. It is qualified
-    only for pi0.5's immutable inference weights: LEAPP metadata does not retain
+    for immutable inference weights in the qualified model adapters: LEAPP metadata does not retain
     original context identity or cache settings for arbitrary mutable models.
     """
     # Private optional APIs are isolated at this pinned, export-only boundary.
@@ -42,7 +42,7 @@ def pi05_compiler_compatibility() -> Iterator[None]:
         or not callable(original_functionalize)
         or not all(hasattr(ACTIVE, name) for name in ("get", "set", "reset"))
     ):
-        raise RuntimeError("pi0.5 export requires the pinned LEAPP compiler/string APIs")
+        raise RuntimeError("Immutable inference export requires the pinned LEAPP compiler/string APIs")
 
     class GroupedAutocastInterpreter(fx.Interpreter):
         def run(self, *args: Any, **kwargs: Any) -> Any:
@@ -67,7 +67,7 @@ def pi05_compiler_compatibility() -> Iterator[None]:
 
     def functionalize(graph: Any, *args: Any, **kwargs: Any) -> Any:
         if getattr(graph, "recording", None) is not False:
-            raise RuntimeError("pi0.5 compiler compatibility requires completed graph recording")
+            raise RuntimeError("Compiler compatibility requires completed graph recording")
         token = ACTIVE.set(None)
         try:
             return original_functionalize(graph, *args, **kwargs)

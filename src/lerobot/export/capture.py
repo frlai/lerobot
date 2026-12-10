@@ -155,6 +155,8 @@ def activate_boundaries(context: Mapping[str, Any], session: _BoundarySink) -> I
                         if pending:
                             outputs["prediction"] = dict(pending)
                         session.outputs(outputs)
+                        if isinstance(session, ExportSession):
+                            session._finalize_sample()
                         return _plain(result)
                     finally:
                         active.set(False)

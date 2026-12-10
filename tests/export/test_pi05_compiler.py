@@ -26,7 +26,7 @@ pytest.importorskip("leapp")
 from leapp.leapp_graph import aten_rewrites, traced_node
 from leapp.leapp_graph.datatypes.primitives.traced_string import ACTIVE
 
-from lerobot.export.patches._compiler import pi05_compiler_compatibility
+from lerobot.export.patches._compiler import immutable_inference_compiler_compatibility
 
 
 def graph(blocks, device="cpu", mixed=False):
@@ -67,7 +67,7 @@ def test_grouped_scopes_match_native_and_restore_ambient(device):
         before = ambient()
         for scale in (0.2, 1.0, 3.0):
             expected = original(module).run(sample * scale)
-            with pi05_compiler_compatibility():
+            with immutable_inference_compiler_compatibility():
                 actual = aten_rewrites._AutocastInterpreter(module).run(sample * scale)
             assert torch.equal(actual, expected)
             assert actual.dtype == expected.dtype
@@ -79,7 +79,7 @@ def test_grouping_bounds_exported_scope_modules():
     module = graph(32)
     sample = torch.tensor([[0.1, 0.2, 0.3, 0.4]])
     baseline = torch.export.export(aten_rewrites._AutocastModule(module), (sample,), strict=False)
-    with pi05_compiler_compatibility():
+    with immutable_inference_compiler_compatibility():
         grouped = torch.export.export(aten_rewrites._AutocastModule(module), (sample,), strict=False)
 
     def modules(program):
@@ -106,7 +106,7 @@ def test_compiler_only_pauses_strings_and_restores_after_failure(monkeypatch):
     monkeypatch.setattr(traced_node, "functionalize_graph", failing)
     token = ACTIVE.set(capture)
     try:
-        with pi05_compiler_compatibility():
+        with immutable_inference_compiler_compatibility():
             assert ACTIVE.get() is capture  # The user/model body keeps its string observer.
             with pytest.raises(RuntimeError, match="completed graph recording"):
                 traced_node.functionalize_graph(SimpleNamespace(recording=True))
@@ -122,7 +122,7 @@ def test_compiler_only_pauses_strings_and_restores_after_failure(monkeypatch):
 
 def test_grouped_interpreter_restores_scopes_after_operation_failure():
     module = graph(1)
-    with pi05_compiler_compatibility():
+    with immutable_inference_compiler_compatibility():
 
         class Failing(aten_rewrites._AutocastInterpreter):
             def call_function(self, *args, **kwargs):
