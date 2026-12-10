@@ -20,6 +20,8 @@ import numpy as np
 import pytest
 import torch
 
+pytest.importorskip("leapp")
+
 from examples.leapp import qualify_pi05
 
 
