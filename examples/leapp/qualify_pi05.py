@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qualify the complete pi0.5 model component on a real, fine-tuned LIBERO checkpoint.
+"""Qualify native pi0.5 inference capture on a real, fine-tuned LIBERO checkpoint.
 
 The exported boundary receives canonical images/state, raw language, and explicit
 sampled diffusion noise. Saved native processors remain inside that boundary.
@@ -21,13 +21,16 @@ Use --collect-only to verify simulation without downloading a gated tokenizer.
 """
 
 import argparse
+import gc
 import importlib.metadata
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import time
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -39,14 +42,12 @@ import yaml
 from lerobot.configs import FeatureType, PolicyFeature, PreTrainedConfig
 from lerobot.envs.configs import LiberoEnvConfig
 from lerobot.envs.factory import make_task_env
-from lerobot.envs.utils import prepare_canonical_observation
-from lerobot.export.annotations import discover_semantics
-from lerobot.export.component import ModelComponent, load_model_component
+from lerobot.export.capture import record_inference
+from lerobot.export.component import load_policy_runner
 from lerobot.export.exporter import export_pipeline
 from lerobot.export.runtime import LeappRunner, make_identity_processors
-from lerobot.export.values import clone_values
 from lerobot.inference import FeatureSpec, ObservationSnapshot, PolicyRunner
-from lerobot.policies.pretrained import PreTrainedPolicy
+from lerobot.policies.common.flow_matching import sample_noise
 from lerobot.policies.rtc.action_queue import ActionQueue
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.processor import TokenizerProcessorStep
@@ -89,82 +90,82 @@ def make_libero_env(suite: str, task_id: int):
     return make_task_env(config, task_group=suite, task_id=task_id, n_envs=1)
 
 
-def make_noise(config: Any, seed: int) -> torch.Tensor:
-    """Sample explicit host-owned noise; never freeze a capture-time random draw."""
-    generator = torch.Generator(device="cpu").manual_seed(seed)
-    return torch.randn((1, config.chunk_size, config.max_action_dim), generator=generator)
+def observation_snapshot(raw: dict[str, np.ndarray], task: str, observation_id: str = ""):
+    """Own raw simulator values; the native runner prepares its ordinary batch."""
+    return ObservationSnapshot(
+        {key: value[0] for key, value in raw.items()},
+        capture_time=time.monotonic(),
+        task=task,
+        observation_id=observation_id,
+    )
 
 
-def model_inputs(raw: dict[str, np.ndarray], task: str, noise: torch.Tensor) -> dict[str, Any]:
-    """Apply the ordinary LeRobot observation component, retaining raw task language."""
-    return {**prepare_canonical_observation(raw), "task": [task], "noise": noise.clone()}
-
-
-def collect_samples(config: Any, suite: str, task_id: int, count: int = 5):
+def collect_samples(suite: str, task_id: int, count: int = 5):
     """Collect actual simulator observations before any source tokenizer/model is needed."""
     env = make_libero_env(suite, task_id)
     try:
         samples = []
         for index in range(count):
             raw, _ = env.reset(seed=index)
-            samples.append(model_inputs(raw, env.latest.task[0], make_noise(config, 1000 + index)))
+            samples.append(observation_snapshot(raw, env.latest.task[0], str(index)))
         return samples, env.descriptor
     finally:
         env.close()
 
 
-def fresh_cases(sample: dict[str, Any], config: Any) -> dict[str, dict[str, Any]]:
-    """Independently vary prompt, physical state, camera values, and diffusion noise."""
-    cases = {name: clone_values(sample) for name in ("held_out", "prompt", "state", "image", "noise")}
-    for value in cases.values():
-        value["noise"] = make_noise(config, 2000)
-    cases["prompt"]["task"] = [sample["task"][0] + ". Move carefully."]
-    cases["state"]["observation.state"][:, :3] += 0.01
-    camera = next(key for key in sample if key.startswith("observation.images."))
-    cases["image"][camera] = cases["image"][camera] * 0.9
-    cases["noise"]["noise"] = make_noise(config, 2001)
+def fresh_cases(sample: ObservationSnapshot) -> dict[str, tuple[ObservationSnapshot, int]]:
+    """Independently vary raw observations, prompt, and native diffusion RNG seed."""
+
+    def changed(*, task=None, state_delta=0.0, image_scale=1.0):
+        features = {key: value.copy() for key, value in sample.features.items()}
+        features["observation.state"][:3] += state_delta
+        camera = next(key for key in features if key.startswith("observation.images."))
+        features[camera] = np.clip(features[camera] * image_scale, 0, 255).astype(np.uint8)
+        return replace(sample, features=features, task=task if task is not None else sample.task)
+
+    cases = {
+        "held_out": (changed(), 2000),
+        "prompt": (changed(task=sample.task + ". Move carefully."), 2000),
+        "state": (changed(state_delta=0.01), 2000),
+        "image": (changed(image_scale=0.9), 2000),
+        "noise": (changed(), 2001),
+    }
     for index, scale in enumerate((0.6, 0.7, 0.8, 0.85, 0.95)):
-        for field in ("state", "image", "noise"):
-            cases[f"{field}_{index}"] = clone_values(cases["held_out"])
-        cases[f"state_{index}"]["observation.state"][:, :3] += 0.02 + index * 0.01
-        cases[f"image_{index}"][camera] *= scale
-        cases[f"noise_{index}"]["noise"] = make_noise(config, 2002 + index)
+        cases[f"state_{index}"] = (changed(state_delta=0.02 + index * 0.01), 2000)
+        cases[f"image_{index}"] = (changed(image_scale=scale), 2000)
+        cases[f"noise_{index}"] = (changed(), 2002 + index)
     return cases
 
 
-class NativeComponentPolicy(PreTrainedPolicy):
-    """Adapt native decoded component output to the same host contract as an artifact."""
+def native_record(host: PolicyRunner, snapshot: ObservationSnapshot, seed: int | None = None):
+    """Observe native numerical boundaries without replacing inference or its RNG."""
+    if seed is not None:
+        torch.manual_seed(seed)
+    with record_inference(host) as record:
+        prediction = host.predict(snapshot)
+    return record, prediction
 
-    config_class = PreTrainedConfig
-    name = "pi05_component_qualification"
 
-    def __init__(self, component: ModelComponent, config: PreTrainedConfig):
-        super().__init__(config)
-        self.component = component
+def check_chunk_postprocessing(host: PolicyRunner, snapshot: ObservationSnapshot) -> None:
+    """Verify saved native decoding is chunk-compatible using a native prediction."""
+    actions = []
 
-    def chunk_inference_spec(self):
-        return self.component.chunk_spec
+    def observe(index, transition):
+        if index == 0:
+            actions.append(transition["action"].detach().clone())
 
-    def predict_action_chunk(self, batch, **kwargs):
-        keys = set(self.component.policy.config.input_features) | {"task", "noise"}
-        inputs = {key: value for key, value in batch.items() if key in keys}
-        return self.component(inputs)["action_chunk"]
-
-    def reset(self):
-        self.component.reset()
-
-    def select_action(self, batch, **kwargs):
-        raise RuntimeError("Qualification playback belongs to the native ActionQueue.")
-
-    def get_optim_params(self):
-        raise RuntimeError("Qualification performs inference only.")
-
-    def forward(self, batch):
-        raise RuntimeError("Qualification performs inference only.")
+    host.postprocessor.before_step_hooks.append(observe)
+    try:
+        record, _ = native_record(host, snapshot, 999)
+    finally:
+        host.postprocessor.before_step_hooks.remove(observe)
+    raw = actions[0]
+    per_action = torch.stack([host.postprocessor(raw[:, index]) for index in range(raw.shape[1])], dim=1)
+    torch.testing.assert_close(record.outputs["action_chunk"], per_action, rtol=0, atol=0)
 
 
 def serving_contract(config, descriptor):
-    """Keep internal empty-camera padding in the source model, outside the serving schema."""
+    """Bind artifact-owned external noise without changing the native policy contract."""
     serving = deepcopy(config)
     serving.input_features = {
         feature.name: serving.input_features[feature.name] for feature in descriptor.features
@@ -189,6 +190,55 @@ def host_runner(policy, features, descriptor):
     )
 
 
+def relocated_replay(bundle, output_dir, rtol, atol, *, source_policy=None):
+    """Replay owned native boundary captures with original implementations blocked."""
+    device = (
+        next((parameter.device for parameter in source_policy.parameters()), torch.device("cpu"))
+        if source_policy is not None
+        else torch.device("cpu")
+    )
+    offload = device.type == "cuda"
+    failure = None
+    try:
+        if offload:
+            # Two parent models plus the isolated child otherwise exceed 24GB.
+            source_policy.to(device="cpu")
+            gc.collect()
+            torch.cuda.empty_cache()
+        subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).with_name("replay_bundle.py")),
+                "--bundle",
+                str(bundle),
+                "--captures",
+                str(output_dir / "capture_inputs.pt"),
+                "--references",
+                str(output_dir / "native_capture_actions.pt"),
+                "--output-dir",
+                str(output_dir / "relocated"),
+                "--rtol",
+                str(rtol),
+                "--atol",
+                str(atol),
+            ],
+            check=True,
+        )
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        if offload:
+            try:
+                source_policy.to(device=device)
+            except Exception as restore_error:
+                if failure is None:
+                    raise
+                failure.add_note(f"Restoring the native policy after replay also failed: {restore_error}")
+                raise failure from restore_error
+    return json.loads((output_dir / "relocated" / "report.json").read_text())
+
+
 def play_episode(host, config, suite, task_id, seed, video_path, *, shadow=None):
     """Run until native termination/truncation, using the existing LeRobot action queue."""
     env = make_libero_env(suite, task_id)
@@ -204,17 +254,29 @@ def play_episode(host, config, suite, task_id, seed, video_path, *, shadow=None)
         for step in range(env.descriptor.max_episode_steps):
             if queue.empty():
                 noise_seed = 1_000_000 + seed * 1000 + refills
-                noise = make_noise(config, noise_seed)
+                torch.manual_seed(noise_seed)
+                features = {key: value[0] for key, value in raw.items()}
+                # The native policy samples internally. Only the source-free
+                # artifact receives a draw at its explicit external noise port.
+                if any(
+                    feature.name == "noise"
+                    for feature in getattr(getattr(host, "capabilities", None), "features", ())
+                ):
+                    noise = sample_noise((1, config.chunk_size, config.max_action_dim), config.device)
+                    features["noise"] = noise[0].cpu().numpy()
                 snapshot = ObservationSnapshot(
-                    {**{key: value[0] for key, value in raw.items()}, "noise": noise[0].numpy()},
+                    features,
                     capture_time=time.monotonic(),
                     task=env.latest.task[0],
                     observation_id=f"{seed}/{step}",
                 )
-                prediction = host.predict(snapshot)
                 if shadow is not None:
-                    shadow(model_inputs(raw, snapshot.task, noise), prediction.canonical_actions)
+                    with record_inference(host) as record:
+                        prediction = host.predict(snapshot)
+                    shadow(record.inputs, record.outputs["action_chunk"].cpu())
                     comparisons += 1
+                else:
+                    prediction = host.predict(snapshot)
                 queue.merge(prediction.canonical_actions, prediction.canonical_actions, 0, task=snapshot.task)
                 noise_seeds.append(noise_seed)
                 refills += 1
@@ -270,7 +332,7 @@ def qualify(args) -> dict[str, Any]:
         },
         "stage": "collecting",
         "qualified": False,
-        "noise_owner": "host explicit seeded float32 tensors",
+        "noise_owner": "native policy RNG; artifact host supplies the same native distribution/device",
         "backend": args.backend,
         "device": args.device,
         "onnxruntime_version": ort.__version__,
@@ -294,26 +356,25 @@ def qualify(args) -> dict[str, Any]:
         config = PreTrainedConfig.from_pretrained(
             args.checkpoint_path, revision=args.revision, cli_overrides=[f"--device={args.device}"]
         )
-        samples, descriptor = collect_samples(config, args.suite, args.task_id)
-        torch.save(samples, output_dir / "capture_inputs.pt")
-        report.update(capture_samples=len(samples), raw_instruction=samples[0]["task"][0])
+        samples, descriptor = collect_samples(args.suite, args.task_id)
+        report.update(capture_samples=len(samples), raw_instruction=samples[0].task)
         save("collected")
         if args.collect_only:
             return report
-        component = load_model_component(
-            args.checkpoint_path, args.revision, device=args.device, fps=descriptor.fps
-        )
-        component.semantics = discover_semantics(
-            component.policy,
-            component.preprocessor,
-            features=(*descriptor.features, descriptor.action_feature),
+        source_host = load_policy_runner(
+            args.checkpoint_path,
+            args.revision,
+            device=args.device,
             fps=descriptor.fps,
+            features=descriptor.features,
+            action_feature=descriptor.action_feature,
+            robot_type=descriptor.robot_type,
         )
         # The saved checkpoint names a Hub tokenizer without a revision. Pin its
         # original native implementation independently of the model weights.
         from transformers import AutoTokenizer
 
-        for step in component.preprocessor.steps:
+        for step in source_host.preprocessor.steps:
             if isinstance(step, TokenizerProcessorStep):
                 step.input_tokenizer = AutoTokenizer.from_pretrained(
                     step.tokenizer_name, revision=args.tokenizer_revision
@@ -323,37 +384,47 @@ def qualify(args) -> dict[str, Any]:
                 "source": step.tokenizer_name,
                 "revision": args.tokenizer_revision,
             }
-            for step in component.preprocessor.steps
+            for step in source_host.preprocessor.steps
             if hasattr(step, "input_tokenizer")
         ]
-        if component.export_config.get("inference_inputs") != {"noise": "noise"}:
-            raise ValueError("pi0.5 qualification requires an explicit exported noise input binding.")
-        native = [component(clone_values(sample))["action_chunk"].cpu() for sample in samples]
-        prepared = component.preprocessor({key: value for key, value in samples[0].items() if key != "noise"})
-        raw_chunk = component.policy.predict_action_chunk(prepared, noise=samples[0]["noise"])
-        per_action = torch.stack(
-            [component.postprocessor(raw_chunk[:, index]) for index in range(raw_chunk.shape[1])], dim=1
-        )
-        torch.testing.assert_close(component.postprocessor(raw_chunk), per_action, rtol=0, atol=0)
+        check_chunk_postprocessing(source_host, samples[0])
         report["chunk_postprocessing_parity"] = True
+        source_host.reset()
+        torch.manual_seed(1000)
+        records = [native_record(source_host, sample)[0] for sample in samples]
+        if any("noise" not in record.inputs for record in records):
+            raise ValueError("Native diffusion noise must be observed as a live exported input")
+        native = [record.outputs["action_chunk"].cpu() for record in records]
+        torch.save([record.inputs for record in records], output_dir / "capture_inputs.pt")
         torch.save(native, output_dir / "native_capture_actions.pt")
         report["denoising_steps"] = config.num_inference_steps
         save("native_baseline")
+        source_host.reset()
+        torch.manual_seed(1000)
         bundle = args.bundle_path or export_pipeline(
-            component, samples, output_dir / "export", backend=args.backend, rtol=args.rtol, atol=args.atol
+            source_host.predict,
+            samples,
+            output_dir / "export",
+            iterations=5,
+            backend=args.backend,
+            config={"provenance": {"checkpoint": args.checkpoint_path, "revision": args.revision}},
+            rtol=args.rtol,
+            atol=args.atol,
         )
         exported = LeappRunner(bundle)
         if not {"task[0]", "noise", "observation.state"} <= set(exported.input_ports):
             raise ValueError("The artifact must expose live raw language, state, and diffusion noise.")
         report["bundle"] = str(bundle)
         save("exported")
-        cases = fresh_cases(samples[0], config)
-        errors, references = {}, {}
-        for name, sample in cases.items():
-            expected = component(clone_values(sample))["action_chunk"].cpu()
-            actual = exported.predict_action_chunk(clone_values(sample)).cpu()
+        cases = fresh_cases(samples[0])
+        errors, references, fresh_inputs = {}, {}, {}
+        for name, (snapshot, seed) in cases.items():
+            record, _ = native_record(source_host, snapshot, seed)
+            expected = record.outputs["action_chunk"].cpu()
+            actual = exported.run(record.inputs)["action_chunk"].cpu()
             torch.testing.assert_close(actual, expected, rtol=args.rtol, atol=args.atol)
             references[name] = expected
+            fresh_inputs[name] = record.inputs
             errors[name] = (actual - expected).abs().max().item()
         report["fresh_max_absolute_errors"] = errors
         report["native_input_sensitivity"] = {
@@ -361,16 +432,18 @@ def qualify(args) -> dict[str, Any]:
             for name, value in references.items()
             if name != "held_out"
         }
-        torch.save(cases, output_dir / "fresh_inputs.pt")
+        torch.save(fresh_inputs, output_dir / "fresh_inputs.pt")
         torch.save(references, output_dir / "fresh_native_actions.pt")
+        report["relocated_policy_free_replay"] = relocated_replay(
+            bundle, output_dir, args.rtol, args.atol, source_policy=source_host.policy
+        )
         save("fresh_replay_passed")
         serving, features = serving_contract(config, descriptor)
-        source_host = host_runner(NativeComponentPolicy(component, serving), features, descriptor)
         artifact_host = host_runner(exported.as_policy(serving), features, descriptor)
 
         # A callable with explicit tolerances keeps the same shared-observation check at every native refill.
         def shadow(inputs, expected):
-            actual = exported.predict_action_chunk(inputs).cpu()[0, : len(expected)]
+            actual = exported.run(inputs)["action_chunk"].cpu()
             torch.testing.assert_close(actual, expected, rtol=args.rtol, atol=args.atol)
 
         report["native_episodes"], report["exported_episodes"] = [], []
@@ -407,7 +480,7 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--suite", default="libero_spatial")
     parser.add_argument("--task-id", type=int, default=0)
-    parser.add_argument("--n-episodes", type=int, default=1)
+    parser.add_argument("--n-episodes", type=int, default=2)
     parser.add_argument("--rtol", type=float, default=1e-4)
     parser.add_argument("--atol", type=float, default=1e-4)
     parser.add_argument("--collect-only", action="store_true")

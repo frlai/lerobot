@@ -34,11 +34,12 @@ from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.export.exporter import ExportSession, export_pipeline
 from lerobot.export.patches import get_model_patches
 from lerobot.export.patches.pi05 import (
-    _prepare_state_tokenizer,
+    _format_pi05_prompts,
     _state_text,
     _StateTextEncoder,
     configure,
     configure_config,
+    make_function_patches,
     validation_context,
 )
 from lerobot.export.runtime import LeappRunner
@@ -93,13 +94,33 @@ def test_prompt_adapter_matches_native_processor(include_state, temporal):
         state = torch.stack([torch.zeros_like(state), state], dim=1)
     batch = {OBS_STATE: state, "task": [" \tPick_the_café\n cup \n", "你好_🦾\nplace cup"]}
     expected = step(batch_to_transition(deepcopy(batch)))
-    actual = _prepare_state_tokenizer(step, batch_to_transition(deepcopy(batch)))
-    assert actual["complementary_data"]["task"] == expected["complementary_data"]["task"]
-    torch.testing.assert_close(actual["observation"][OBS_STATE], state, equal_nan=True)
+    original_state = state.clone()
+    actual = _format_pi05_prompts(state, batch["task"], include_state_in_prompt=include_state)
+    assert actual == expected["complementary_data"]["task"]
+    torch.testing.assert_close(state, original_state, equal_nan=True)
+
+
+@pytest.mark.parametrize("include_state", [False, True])
+def test_native_prompt_helper_preserves_saved_prompt_bytes(include_state):
+    """Extraction preserves punctuation, whitespace, Unicode, and original bin labels."""
+    from lerobot.policies.pi05.processor_pi05 import _format_pi05_prompts as native_prompts
+
+    state = torch.tensor([[-2.0, -1.0, 0.0, 2.0], [-0.5, 0.5, -float("inf"), float("inf")]])
+    tasks = [" \tPick_the_café\n cup \n", "你好_🦾\nplace cup"]
+    expected = (
+        [
+            "Task: Pick the café  cup, State: -1 0 128 255;\nAction: ",
+            "Task: 你好 🦾 place cup, State: 64 192 -1 255;\nAction: ",
+        ]
+        if include_state
+        else ["Task: Pick the café  cup;\nAction: ", "Task: 你好 🦾 place cup;\nAction: "]
+    )
+    for formatter in (native_prompts, _format_pi05_prompts):
+        actual = formatter(state, tasks, include_state_in_prompt=include_state)
+        assert [text.encode("utf-8") for text in actual] == [text.encode("utf-8") for text in expected]
 
 
 def test_pi05_patch_declarations_and_configuration_restore():
-    assert get_model_patches("pi05").inference_inputs == {"noise": "noise"}
     config = SimpleNamespace(compile_model=True)
     with configure_config(config):
         assert config.compile_model is False
@@ -110,7 +131,7 @@ def test_pi05_patch_declarations_and_configuration_restore():
     assert config.compile_model is True
     original = Pi05PrepareStateTokenizerProcessorStep.__call__
     with pytest.raises(RuntimeError), configure(None):
-        assert Pi05PrepareStateTokenizerProcessorStep.__call__ is not original
+        assert Pi05PrepareStateTokenizerProcessorStep.__call__ is original
         raise RuntimeError("intentional capture failure")
     assert Pi05PrepareStateTokenizerProcessorStep.__call__ is original
 
@@ -125,18 +146,65 @@ def test_numeric_state_cannot_silently_freeze_without_string_capture():
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_valid_convolution_padding_is_scoped_and_restored(fail):
+def test_valid_convolution_function_patch_is_scoped_and_restored(tmp_path, fail):
+    import leapp
+    from torch.nn import functional
+
+    from lerobot.policies.pi05 import processor_pi05
+
     policy = torch.nn.Conv2d(3, 16, 14, stride=14, padding="valid").eval()
     sample = torch.randn(1, 3, 28, 28)
     expected = policy(sample)
+    original = functional.conv2d
+    original_format = processor_pi05._format_pi05_prompts
+    original_processor = Pi05PrepareStateTokenizerProcessorStep.__call__
     expected_error = (
         pytest.raises(RuntimeError, match="intentional capture failure") if fail else nullcontext()
     )
     with expected_error, configure(SimpleNamespace(policy=policy)):
-        assert policy.padding == (0, 0)
-        torch.testing.assert_close(policy(sample), expected, rtol=0, atol=0)
-        if fail:
-            raise RuntimeError("intentional capture failure")
+        leapp.start("conv", save_path=str(tmp_path), patching=list(make_function_patches(None)))
+        try:
+            assert policy.padding == "valid"
+            assert functional.conv2d is not original
+            assert processor_pi05._format_pi05_prompts is not original_format
+            assert Pi05PrepareStateTokenizerProcessorStep.__call__ is original_processor
+            tracked = leapp.annotate.input_tensors("conv", {"image": sample.clone()})
+            torch.testing.assert_close(policy(tracked), expected, rtol=0, atol=0)
+            if fail:
+                raise RuntimeError("intentional capture failure")
+        finally:
+            leapp.stop()
+            leapp.ExportManager().reset_nodes()
+    assert policy.padding == "valid"
+    assert functional.conv2d is original
+    assert processor_pi05._format_pi05_prompts is original_format
+
+
+def test_valid_convolution_bfloat16_capture_matches_native(tmp_path):
+    """The function patch retains native autocast precision through normalization."""
+    import leapp
+
+    policy = torch.nn.Conv2d(3, 4, 2, stride=2, padding="valid").eval()
+    sample = torch.randn(1, 3, 8, 8)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        expected = policy(sample)
+    with configure(SimpleNamespace(policy=policy)):
+        leapp.start("conv", save_path=str(tmp_path), patching=list(make_function_patches(None)))
+        try:
+            tracked = leapp.annotate.input_tensors("conv", {"image": sample.clone()})
+            with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+                actual = policy(tracked)
+            leapp.annotate.output_tensors("conv", {"result": actual}, export_with="pt2")
+            leapp.stop()
+            normalized = leapp.ExportManager().nodes["conv"].m
+            with torch.no_grad():
+                replay = normalized(sample)
+            assert replay.dtype == expected.dtype == torch.bfloat16
+            torch.testing.assert_close(replay, expected, rtol=0, atol=0)
+        finally:
+            if leapp.ExportManager.is_interpret_graph_enabled():
+                leapp.stop()
+            leapp.ExportManager().reset_nodes()
     assert policy.padding == "valid"
 
 

@@ -14,7 +14,20 @@
 
 """Optional model-component export. Annotation and state declarations are import-light."""
 
-from .annotations import export_semantics
+from typing import TYPE_CHECKING
+
+from .annotations import export_boundary, export_semantics
 from .state import StateBinding
 
-__all__ = ["StateBinding", "export_semantics"]
+if TYPE_CHECKING:
+    from .exporter import export_pipeline
+
+__all__ = ["StateBinding", "export_boundary", "export_pipeline", "export_semantics"]
+
+
+def __getattr__(name: str):
+    if name == "export_pipeline":
+        from .exporter import export_pipeline
+
+        return export_pipeline
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -22,7 +22,7 @@ import torch
 
 from lerobot.export.patches.smolvla import (
     _append_newline,
-    _newline_complementary_data,
+    _ensure_task_newline,
     configure,
     configure_config,
     make_function_patches,
@@ -49,8 +49,13 @@ from lerobot.processor import NewLineTaskProcessorStep
 def test_newline_adapter_matches_native_values(task):
     source = {"task": task, "index": 3}
     expected = NewLineTaskProcessorStep().complementary_data(deepcopy(source))
-    assert _newline_complementary_data(deepcopy(source)) == expected
-    assert _newline_complementary_data({"index": 3}) == {"index": 3}
+    actual = deepcopy(source)
+    if isinstance(task, str):
+        actual["task"] = _ensure_task_newline(task)
+    elif isinstance(task, list) and all(isinstance(item, str) for item in task):
+        actual["task"] = [_ensure_task_newline(item) for item in task]
+    assert actual == expected
+    assert NewLineTaskProcessorStep().complementary_data({"index": 3}) == {"index": 3}
 
 
 def test_smolvla_configuration_and_prompt_patch_restore_after_failure():
@@ -63,7 +68,7 @@ def test_smolvla_configuration_and_prompt_patch_restore_after_failure():
     assert config.compile_model is True
     original = NewLineTaskProcessorStep.complementary_data
     with pytest.raises(RuntimeError, match="intentional"), configure(None):
-        assert NewLineTaskProcessorStep.complementary_data is not original
+        assert NewLineTaskProcessorStep.complementary_data is original
         raise RuntimeError("intentional capture failure")
     assert NewLineTaskProcessorStep.complementary_data is original
 
@@ -98,6 +103,7 @@ def test_live_newlines_and_hf_tokens_export_and_replay(tmp_path, backend):
         PolicyProcessorPipeline,
         TokenizerProcessorStep,
         batch_to_transition,
+        newline_task_processor,
         transition_to_batch,
     )
     from lerobot.processor.batch_processor import AddBatchDimensionProcessorStep
@@ -151,8 +157,10 @@ def test_live_newlines_and_hf_tokens_export_and_replay(tmp_path, backend):
         {"observation.state": torch.zeros(1, 1), "task": [text]} for text in ("pick cup", "place bowl\n")
     ]
     original = NewLineTaskProcessorStep.complementary_data
+    original_helper = newline_task_processor._ensure_task_newline
     bundle = export_pipeline(pipeline, samples, tmp_path, backend=backend)
     assert NewLineTaskProcessorStep.complementary_data is original
+    assert newline_task_processor._ensure_task_newline is original_helper
     runner = LeappRunner(bundle)
     for text in ("pick cup\n", "pick cup\n\n", "place bowl", "你好", ""):
         observation = {"observation.state": torch.zeros(1, 1), "task": [text]}

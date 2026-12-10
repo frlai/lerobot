@@ -45,6 +45,7 @@ from huggingface_hub import hf_hub_download, snapshot_download
 from safetensors.torch import load_file, save_file
 
 from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
+from lerobot.export.annotations import export_boundary
 from lerobot.lerobot_types import (
     EnvAction,
     EnvTransition,
@@ -306,6 +307,7 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         repr=False,
     )
 
+    @export_boundary("processor")
     def __call__(self, data: TInput) -> TOutput:
         """Processes input data through the full pipeline.
 

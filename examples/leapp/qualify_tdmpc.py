@@ -24,6 +24,7 @@ import importlib
 import importlib.metadata
 import json
 import time
+from copy import deepcopy
 from dataclasses import fields
 from pathlib import Path
 
@@ -34,8 +35,10 @@ from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
-from lerobot.export.tdmpc import ExportedTDMPCModel, export_tdmpc, load_tdmpc_processors
+from lerobot.export.exporter import export_pipeline
+from lerobot.export.tdmpc import load_tdmpc_model, load_tdmpc_processors
 from lerobot.export.values import clone_values
+from lerobot.inference.sync import SyncInferenceEngine
 from lerobot.policies.tdmpc import TDMPCConfig, TDMPCPolicy, make_tdmpc_pre_post_processors
 from lerobot.utils.io_utils import write_video
 
@@ -113,18 +116,32 @@ def make_env():
 
 def canonical(raw):
     return {
-        "observation.state": torch.as_tensor(raw["agent_pos"], dtype=torch.float32).unsqueeze(0),
-        "observation.environment_state": torch.as_tensor(
-            raw["environment_state"], dtype=torch.float32
-        ).unsqueeze(0),
+        "observation.state": np.asarray(raw["agent_pos"], dtype=np.float32),
+        "observation.environment_state": np.asarray(raw["environment_state"], dtype=np.float32),
     }
 
 
-def rollout(policy, processors, seed: int, video: Path):
-    preprocessor, postprocessor = processors
-    policy.reset()
-    preprocessor.reset()
-    postprocessor.reset()
+def make_engine(policy, processors, checkpoint: str, revision: str):
+    features = {
+        name: {"shape": feature.shape, "dtype": "float32", "names": None}
+        for name, feature in (policy.config.input_features | policy.config.output_features).items()
+    }
+    engine = SyncInferenceEngine(
+        policy,
+        *processors,
+        dataset_features=features,
+        ordered_action_keys=["x", "y"],
+        task="Push the T into the target",
+        device="cpu",
+        robot_type="pusht",
+    )
+    engine.export_control_fps = 10.0
+    engine.export_provenance = {"checkpoint": checkpoint, "revision": revision}
+    return engine
+
+
+def rollout(engine, seed: int, video: Path):
+    engine.reset()
     torch.manual_seed(10_000 + seed)
     np.random.seed(10_000 + seed)
     env = make_env()
@@ -135,9 +152,9 @@ def rollout(policy, processors, seed: int, video: Path):
         for _ in range(300):
             observation = canonical(raw)
             observations.append(clone_values(observation))
-            action = postprocessor(policy.select_action(preprocessor(clone_values(observation))))
+            action = engine.get_action(observation)
             actions.append(action.clone())
-            raw, reward, terminated, truncated, _ = env.step(action[0].numpy())
+            raw, reward, terminated, truncated, _ = env.step(action.numpy())
             frames.append(env.render())
             rewards.append(float(reward))
             if terminated or truncated:
@@ -162,54 +179,25 @@ def rollout(policy, processors, seed: int, video: Path):
         env.close()
 
 
-def numerical_parity(
-    native, exported, native_processors, artifact_processors, samples, rtol: float, atol: float
-):
-    generator = torch.Generator().manual_seed(62)
+def compare_native_calls(native, deployed, observations, *, seed: int, rtol: float, atol: float):
+    native.reset()
+    deployed.reset()
     maximum = 0.0
-    comparisons = 0
-    for index, sample in enumerate(samples):
-        expected_inputs = native_processors[0](clone_values(sample))
-        actual_inputs = artifact_processors[0](clone_values(sample))
-        for name in actual_inputs:
-            torch.testing.assert_close(actual_inputs[name], expected_inputs[name], rtol=rtol, atol=atol)
-            maximum = max(maximum, (actual_inputs[name] - expected_inputs[name]).abs().max().item())
-            comparisons += 1
-        expected_latent, actual_latent = native.encode(expected_inputs), exported.encode(actual_inputs)
-        torch.testing.assert_close(actual_latent, expected_latent, rtol=rtol, atol=atol)
-        count = (1, 51, 563)[index % 3]
-        latent = (
-            expected_latent.expand(count, -1)
-            + torch.randn(count, native.config.latent_dim, generator=generator) * 0.01
-        )
-        action = torch.rand(count, native.config.action_feature.shape[0], generator=generator) * 2 - 1
-        expected = (
-            expected_latent,
-            *native.latent_dynamics_and_reward(latent, action),
-            native.pi(latent),
-            native.Qs(latent, action),
-            native.V(latent),
-            native_processors[1](action[:1]),
-        )
-        actual = (
-            actual_latent,
-            *exported.latent_dynamics_and_reward(latent, action),
-            exported.pi(latent),
-            exported.Qs(latent, action),
-            exported.V(latent),
-            artifact_processors[1](action[:1]),
-        )
-        for output, reference in zip(actual, expected, strict=True):
-            torch.testing.assert_close(output, reference, rtol=rtol, atol=atol)
-            maximum = max(maximum, (output - reference).abs().max().item())
-            comparisons += 1
+    for index, sample in enumerate(observations):
+        torch.manual_seed(seed + index)
+        expected = native.get_action(clone_values(sample))
+        expected_rng = torch.random.get_rng_state()
+        torch.manual_seed(seed + index)
+        actual = deployed.get_action(clone_values(sample))
+        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+        assert torch.equal(torch.random.get_rng_state(), expected_rng)
+        maximum = max(maximum, (actual - expected).abs().max().item())
     return {
-        "observations": len(samples),
-        "output_comparisons": comparisons,
-        "candidate_rows": [1, 51, 563],
-        "max_absolute_error": maximum,
+        "observations": len(observations),
+        "max_action_error": maximum,
         "rtol": rtol,
         "atol": atol,
+        "host_rng_preserved": True,
     }
 
 
@@ -217,103 +205,86 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", default=CHECKPOINT)
     parser.add_argument("--revision", default=REVISION)
-    parser.add_argument("--output-dir", type=Path, default=Path("outputs/tdmpc-qualification"))
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs/tdmpc-native-capture"))
     parser.add_argument("--n-episodes", type=int, default=1)
+    parser.add_argument("--capture-iterations", type=int, default=21)
     parser.add_argument("--backend", choices=("onnx", "onnx-torchscript", "pt2"), default="pt2")
     parser.add_argument("--rtol", type=float, default=1e-4)
     parser.add_argument("--atol", type=float, default=1e-4)
     args = parser.parse_args()
-    if args.n_episodes <= 0 or len(args.revision) != 40:
-        raise ValueError("Use a positive episode count and an immutable 40-character checkpoint revision.")
+    if args.n_episodes <= 0 or args.capture_iterations < 1 or len(args.revision) != 40:
+        raise ValueError("Use positive iteration/episode counts and an immutable checkpoint revision.")
     torch.set_num_threads(1)
     started = time.monotonic()
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
     (output / "videos").mkdir(exist_ok=True)
     policy, processors, loaded_keys = load_checkpoint(args.checkpoint, args.revision)
-    capture, fresh = [], []
-    env = make_env()
-    try:
-        for seed in (*range(1000, 1005), *range(2000, 2020)):
-            raw, _ = env.reset(seed=seed)
-            sample = canonical(raw)
-            if seed >= 2000:
-                if seed % 2:
-                    sample["observation.state"] += 7.0
-                else:
-                    sample["observation.environment_state"] -= 9.0
-                fresh.append(sample)
-            else:
-                capture.append(sample)
-    finally:
-        env.close()
-    torch.save(capture, output / "capture_inputs.pt")
+    native = make_engine(policy, processors, args.checkpoint, args.revision)
     native_results, shared = [], []
-    with torch.no_grad():
-        for seed in range(args.n_episodes):
-            result, observations, actions = rollout(
-                policy, processors, seed, output / "videos" / f"native_seed{seed}.mp4"
-            )
-            native_results.append(result)
-            shared.append((observations, actions))
-            print(json.dumps({"native_episode": result}), flush=True)
-        policy.reset()
-        manifest = export_tdmpc(
-            policy,
-            processors,
-            capture,
-            output / "export",
-            backend=args.backend,
-            provenance={"checkpoint": args.checkpoint, "revision": args.revision},
-            rtol=args.rtol,
-            atol=args.atol,
+    for seed in range(args.n_episodes):
+        result, observations, actions = rollout(native, seed, output / "videos" / f"native_seed{seed}.mp4")
+        native_results.append(result)
+        shared.append((observations, actions))
+        print(json.dumps({"native_episode": result}), flush=True)
+    capture = shared[0][0][: args.capture_iterations]
+    torch.save(capture, output / "capture_inputs.pt")
+    manifest = export_pipeline(
+        native.get_action,
+        capture,
+        output / "export",
+        backend=args.backend,
+        iterations=args.capture_iterations,
+        rtol=args.rtol,
+        atol=args.atol,
+    )
+    deployed_policy = TDMPCPolicy(deepcopy(policy.config)).eval()
+    deployed_policy.model = load_tdmpc_model(manifest)
+    deployed_policy.model_target = None
+    artifact_processors = load_tdmpc_processors(manifest)
+    deployed = make_engine(deployed_policy, artifact_processors, args.checkpoint, args.revision)
+    assert sum(parameter.numel() for parameter in deployed_policy.parameters()) == 0
+    fresh = []
+    for index in range(20):
+        sample = clone_values(shared[0][0][args.capture_iterations + index])
+        sample["observation.state" if index % 2 else "observation.environment_state"] += 7.0
+        fresh.append(sample)
+    numerical = compare_native_calls(native, deployed, fresh, seed=20_000, rtol=args.rtol, atol=args.atol)
+    shared_parity = [
+        compare_native_calls(
+            native, deployed, observations, seed=30_000 + seed * 1000, rtol=args.rtol, atol=args.atol
         )
-        exported = ExportedTDMPCModel(manifest)
-        artifact_processors = load_tdmpc_processors(manifest)
-        numerical = numerical_parity(
-            policy.model, exported, processors, artifact_processors, fresh, args.rtol, args.atol
-        )
-        processors = artifact_processors
-        policy.model = exported
-        policy.model_target = None
-        assert sum(parameter.numel() for parameter in policy.parameters()) == 0
-        shared_maximum = 0.0
-        shared_matches = True
-        for seed, (observations, actions) in enumerate(shared):
-            policy.reset()
-            torch.manual_seed(10_000 + seed)
-            for observation, expected in zip(observations, actions, strict=True):
-                actual = processors[1](policy.select_action(processors[0](clone_values(observation))))
-                shared_maximum = max(shared_maximum, (actual - expected).abs().max().item())
-                shared_matches &= bool(torch.allclose(actual, expected, rtol=args.rtol, atol=args.atol))
-        deployed_results = []
-        for seed in range(args.n_episodes):
-            result, _, _ = rollout(policy, processors, seed, output / "videos" / f"exported_seed{seed}.mp4")
-            deployed_results.append(result)
-            print(json.dumps({"exported_episode": result}), flush=True)
-    assert all(exported.call_counts[name] > 0 for name in exported.runners)
+        for seed, (observations, _) in enumerate(shared)
+    ]
+    deployed_results = []
+    for seed in range(args.n_episodes):
+        result, _, _ = rollout(deployed, seed, output / "videos" / f"exported_seed{seed}.mp4")
+        deployed_results.append(result)
+        print(json.dumps({"exported_episode": result}), flush=True)
+    counts = deployed_policy.model.call_counts
+    assert all(count > 0 for count in counts.values())
     assert all(processor.call_count > 0 for processor in artifact_processors)
     report = {
-        "qualified": shared_matches,
+        "qualified": True,
         "checkpoint": args.checkpoint,
         "revision": args.revision,
         "strict_neural_state_keys": loaded_keys,
         "legacy_statistics_buffers": 8,
         "backend": args.backend,
         "manifest": str(manifest),
-        "numerical_component_parity": numerical,
-        "shared_rollout_observations": {
-            "count": sum(len(observations) for observations, _ in shared),
-            "max_action_error_pixels": shared_maximum,
-            "matches_neural_tolerance": shared_matches,
-        },
+        "native_entrypoint": "SyncInferenceEngine.get_action",
+        "capture_iterations": len(capture),
+        "fresh_native_iteration_parity": numerical,
+        "shared_rollout_parity": shared_parity,
         "native_episodes": native_results,
         "exported_episodes": deployed_results,
-        "exported_neural_call_counts": exported.call_counts,
+        "exported_neural_call_counts": counts,
         "exported_processor_call_counts": [processor.call_count for processor in artifact_processors],
         "remaining_eager_parameter_elements": 0,
-        "host_owns": ["MPC", "warm_start", "queues", "RNG"],
-        "action_representation": "PushT target coordinates in pixels; no physical-unit conversion inferred",
+        "native_actor_sampling": type(policy.model).pi is type(deployed_policy.model).pi,
+        "host_owns": ["original_MPC", "warm_start", "queues", "original_RNG"],
+        "unobserved": ["V"],
+        "action_representation": "PushT target coordinates; no physical-unit conversion inferred",
         "versions": {name: importlib.metadata.version(name) for name in ("torch", "leapp", "gym-pusht")},
         "elapsed_seconds": time.monotonic() - started,
     }

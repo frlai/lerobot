@@ -84,7 +84,7 @@ def _snapshot(owners: Mapping[str, Any]) -> dict[str, tuple[torch.Tensor, bool]]
     return tensors
 
 
-def discover_states(component: Any, samples: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def discover_states(component: Any, samples: Iterable[Any]) -> list[dict[str, Any]]:
     """Report tensor changes across eager calls; do not guess that every buffer is state.
 
     Discovery executes the component and resets it before and afterwards. Candidates
@@ -94,11 +94,12 @@ def discover_states(component: Any, samples: Iterable[Mapping[str, Any]]) -> lis
     """
     from .values import clone_values
 
-    reset = getattr(component, "reset", None)
+    owner = getattr(component, "__self__", component)
+    reset = getattr(owner, "reset", None)
     if reset is None:
         raise ValueError("State discovery requires a component reset() method")
     reset()
-    owners = _state_owners(component)
+    owners = _state_owners(owner)
     previous = _snapshot(owners)
     candidates: dict[str, dict[str, Any]] = {}
     try:

@@ -25,6 +25,7 @@ from .act import configure_config as configure_act_config
 from .pi05 import (
     configure as configure_pi05,
     configure_config as configure_pi05_config,
+    make_function_patches as pi05_function_patches,
     validation_context as validate_pi05_context,
 )
 from .smolvla import (
@@ -54,24 +55,22 @@ class ModelPatches:
     configure: Callable[[Any], AbstractContextManager[Any]] | None = None
     configure_config: Callable[[Any], AbstractContextManager[Any]] | None = None
     validation_context: Callable[[Any, str], AbstractContextManager[Any]] | None = None
-    inference_inputs: Mapping[str, str] = field(default_factory=dict)
     backend_params: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 _MODEL_PATCHES: dict[str, ModelPatches] = {
     "act": ModelPatches(configure_config=configure_act_config),
     "pi05": ModelPatches(
+        functions=pi05_function_patches,
         configure=configure_pi05,
         configure_config=configure_pi05_config,
         validation_context=validate_pi05_context,
-        inference_inputs={"noise": "noise"},
         backend_params={"onnx": {"opset_version": 22}, "onnx-dynamo": {"opset_version": 22}},
     ),
     "smolvla": ModelPatches(
         functions=smolvla_function_patches,
         configure=configure_smolvla,
         configure_config=configure_smolvla_config,
-        inference_inputs={"noise": "noise"},
     ),
 }
 

@@ -19,20 +19,22 @@ adapter isolates its packed UTF-8 bridge here; neither the model implementation
 nor the Hugging Face tokenizer is replaced.
 """
 
+from __future__ import annotations
+
 import gc
 from collections.abc import Iterator
 from contextlib import contextmanager
-from functools import lru_cache, wraps
-from typing import Any
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
-from lerobot.lerobot_types import EnvTransition, TransitionKey
-from lerobot.utils.constants import OBS_STATE
-
 from ._compiler import pi05_compiler_compatibility
 from ._processors import clear_processor_transitions, processor_cache_context
+
+if TYPE_CHECKING:
+    from leapp import FunctionPatch
 
 
 class _StateTextEncoder(torch.nn.Module):
@@ -106,31 +108,51 @@ def _state_text(state: torch.Tensor) -> str:
     return TracedString.from_packed(sample, capture, packed)
 
 
-def _prepare_state_tokenizer(step: Any, transition: EnvTransition) -> EnvTransition:
-    """Use the original prompt contract with a traceable numeric-state string bridge."""
-    transition = transition.copy()
-    observation = transition.get(TransitionKey.OBSERVATION)
-    state = observation.get(OBS_STATE) if observation is not None else None
-    if state is None:
-        raise ValueError("State is required for PI05")
-    complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA)
-    if complementary_data is None:
-        raise ValueError("Complementary data is required for PI05")
-    tasks = complementary_data.get(step.task_key)
-    if tasks is None:
-        raise ValueError("No task found in complementary data")
+def _format_pi05_prompts(
+    state: torch.Tensor, tasks: list[str], *, include_state_in_prompt: bool
+) -> list[str]:
+    """Lower only native prompt formatting to traced numeric and string operations."""
     state = state.clone()
     prompt_state = state[:, -1] if state.ndim == 3 else state
     prompts = []
     for index, task in enumerate(tasks):
         cleaned = task.strip().replace("_", " ").replace("\n", " ")
-        if step.include_state_in_prompt:
+        if include_state_in_prompt:
             prompt = "Task: " + cleaned + ", State: " + _state_text(prompt_state[index]) + ";\nAction: "
         else:
             prompt = "Task: " + cleaned + ";\nAction: "
         prompts.append(prompt)
-    complementary_data[step.task_key] = prompts
-    return transition
+    return prompts
+
+
+def make_function_patches(component: Any) -> tuple[FunctionPatch, ...]:
+    """Use public patches for the prompt helper and equivalent valid-convolution path."""
+    from leapp import FunctionPatch
+    from torch.nn import functional
+
+    from lerobot.policies.pi05 import processor_pi05
+
+    original_conv2d = functional.conv2d
+
+    def conv2d(
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        stride: Any = 1,
+        padding: Any = 0,
+        dilation: Any = 1,
+        groups: int = 1,
+    ) -> torch.Tensor:
+        # Torch's autocast decomposition drops casts for conv2d.padding.
+        # Numeric zero padding selects the equivalent conv2d.default path.
+        if isinstance(padding, str) and padding == "valid":
+            padding = 0
+        return original_conv2d(input, weight, bias, stride, padding, dilation, groups)
+
+    return (
+        FunctionPatch(processor_pi05, "_format_pi05_prompts", _format_pi05_prompts),
+        FunctionPatch(functional, "conv2d", conv2d),
+    )
 
 
 @contextmanager
@@ -186,41 +208,11 @@ def validation_context(component: Any, backend: str) -> Iterator[None]:
 
 @contextmanager
 def configure(component: Any) -> Iterator[None]:
-    """Replace only prompt formatting during capture and restore the original method."""
-    from leapp import ExportManager
+    """Scope compiler compatibility and processor-cache ownership around capture."""
     from leapp.leapp_graph.datatypes.primitives.traced_string import ACTIVE, TracedString
-
-    from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep
 
     if not callable(getattr(TracedString, "from_packed", None)) or not hasattr(ACTIVE, "get"):
         raise RuntimeError("pi0.5 export requires the pinned LEAPP packed-string capture API")
     _state_encoder()  # Build constant lookup tables before LEAPP installs tracing patches.
-    processor_type: Any = Pi05PrepareStateTokenizerProcessorStep
-    original = processor_type.__call__
-
-    @wraps(original)
-    def capture(step: Pi05PrepareStateTokenizerProcessorStep, transition: EnvTransition) -> EnvTransition:
-        if not ExportManager.is_interpret_graph_enabled():
-            return original(step, transition)
-        return _prepare_state_tokenizer(step, transition)
-
     with pi05_compiler_compatibility(), processor_cache_context(component):
-        policy = getattr(component, "policy", None)
-        valid_convolutions: list[torch.nn.Conv2d] = []
-        if policy is not None:
-            valid_convolutions = [
-                module
-                for module in policy.modules()
-                if isinstance(module, torch.nn.Conv2d) and module.padding == "valid"
-            ]
-        try:
-            # Torch's autocast decomposition drops casts for conv2d.padding.
-            # Numeric zero padding selects the equivalent conv2d.default path.
-            for module in valid_convolutions:
-                module.padding = (0, 0)
-            processor_type.__call__ = capture
-            yield
-        finally:
-            processor_type.__call__ = original
-            for module in valid_convolutions:
-                module.padding = "valid"
+        yield

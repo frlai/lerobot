@@ -12,17 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qualify a real ACT checkpoint through export, scheduling and seeded PushT deployment.
-
-Run with the leapp, pusht and evaluation extras. Assets and results stay outside
-source control. No training or hardware is needed; every comparison runs on CPU.
-"""
+"""Qualify ACT by capturing the original PolicyRunner inference path on PushT."""
 
 import argparse
 import importlib
 import importlib.metadata
 import json
-import shutil
 import subprocess
 import sys
 import time
@@ -31,13 +26,15 @@ from pathlib import Path
 import gymnasium as gym
 import numpy as np
 import torch
-import yaml
 
-from lerobot.envs.utils import prepare_canonical_observation
 from lerobot.export.act import DEFAULT_ACT_CHECKPOINT, DEFAULT_ACT_REVISION
-from lerobot.export.component import load_model_component
+from lerobot.export.capture import record_inference
+from lerobot.export.component import load_policy_runner
 from lerobot.export.runtime import LeappRunner
 from lerobot.export.values import clone_values
+from lerobot.inference import ObservationSnapshot
+from lerobot.policies.rtc.action_queue import ActionQueue
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.scripts.lerobot_eval_leapp import LeappEvalConfig, evaluate, pusht_observation
 from lerobot.scripts.lerobot_export_leapp import LeappExportConfig, export_main
 
@@ -53,18 +50,22 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
             checkpoint_path=checkpoint_path, revision=revision, output_dir=output_dir / "export"
         )
     )
-    description = yaml.safe_load(bundle.read_text())
-    assert len(description["models"]) == 1
-    assert description["models"]["policy"]["parameters"]["backend"] == "onnx"
-    pipeline = load_model_component(checkpoint_path, revision, fps=10.0)
-    runner = LeappRunner(bundle)
+    native = load_policy_runner(checkpoint_path, revision, fps=10.0)
+    deployed = LeappRunner(bundle)
     importlib.import_module("gym_pusht")
     env = gym.make(
         "gym_pusht/PushT-v0", obs_type="pixels_agent_pos", render_mode="rgb_array", max_episode_steps=300
     )
-    samples = []
-    max_error = 0.0
-    comparison_count = 0
+    max_error, comparison_count = 0.0, 0
+
+    def snapshot(raw, capture_time=0.0):
+        values = pusht_observation(raw, input_format="raw")
+        return ObservationSnapshot({name: value[0] for name, value in values.items()}, capture_time, "")
+
+    def predict(observation):
+        with record_inference(native) as record:
+            chunk = native.predict(observation)
+        return record, chunk
 
     def compare(actual, expected):
         nonlocal max_error, comparison_count
@@ -72,109 +73,99 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
         max_error = max(max_error, (actual - expected).abs().max().item())
         comparison_count += 1
 
+    samples, snapshots, references = [], [], []
     try:
-        # Different seeds from the five capture samples; independent image/state perturbations.
         for seed in range(100, 120):
             raw, _ = env.reset(seed=seed)
-            observation = {key: value.copy() for key, value in pusht_observation(raw).items()}
             if seed % 3 == 0:
-                image = observation["observation.image"]
-                observation["observation.image"] = np.clip(image.astype(np.int16) + 7, 0, 255).astype(
-                    np.uint8
-                )
+                raw["pixels"] = np.clip(raw["pixels"].astype(np.int16) + 7, 0, 255).astype(np.uint8)
             elif seed % 3 == 1:
-                observation["observation.state"] += np.array([[5.0, -3.0]], dtype=np.float32)
-            observation = prepare_canonical_observation(observation)
-            compare(runner.predict_action_chunk(observation), pipeline(observation)["action_chunk"])
-            samples.append(observation)
+                raw["agent_pos"] = raw["agent_pos"] + np.array([5.0, -3.0], dtype=np.float32)
+            observation = snapshot(raw)
+            record, _ = predict(observation)
+            compare(deployed.predict_action_chunk(record.inputs), record.outputs["action_chunk"])
+            samples.append(record.inputs)
+            snapshots.append(observation)
+            references.append(record.outputs["action_chunk"])
 
         saved_observation = clone_values(samples[0])
-        owned_chunk = runner.predict_action_chunk(samples[0])
+        owned_chunk = deployed.predict_action_chunk(samples[0])
         saved_chunk = owned_chunk.clone()
-        owned_action = runner.select_action(samples[0])
+        owned_action = deployed.select_action(samples[0])
         saved_action = owned_action.clone()
-        runner.predict_action_chunk(samples[1])
-        runner.reset()
+        deployed.predict_action_chunk(samples[1])
+        deployed.reset()
         for key, expected in saved_observation.items():
-            torch.testing.assert_close(samples[0][key], expected, rtol=0, atol=0)
+            if isinstance(expected, torch.Tensor):
+                torch.testing.assert_close(samples[0][key], expected, rtol=0, atol=0)
         torch.testing.assert_close(owned_chunk, saved_chunk, rtol=0, atol=0)
         torch.testing.assert_close(owned_action, saved_action, rtol=0, atol=0)
 
-        # A whole-chunk postprocessor must agree with the original per-action call.
-        batch = pipeline.preprocessor(samples[0])
-        chunk = pipeline.policy.predict_action_chunk(batch)
-        per_action = torch.stack([pipeline.postprocessor(chunk[:, i]) for i in range(chunk.shape[1])], dim=1)
-        torch.testing.assert_close(pipeline.postprocessor(chunk), per_action, rtol=0, atol=0)
+        # Observe the native decoder's input, without reconstructing inference.
+        model_actions = []
 
-        # At least three queue refills, and reset while a chunk remains queued.
+        def observe(index, transition):
+            if index == 0:
+                model_actions.append(transition["action"].detach().clone())
+
+        native.postprocessor.before_step_hooks.append(observe)
+        try:
+            record, _ = predict(snapshots[0])
+        finally:
+            native.postprocessor.before_step_hooks.remove(observe)
+        raw = model_actions[0]
+        per_action = torch.stack([native.postprocessor(raw[:, i]) for i in range(raw.shape[1])], dim=1)
+        torch.testing.assert_close(record.outputs["action_chunk"], per_action, rtol=0, atol=0)
+
         schedule_steps = 0
-        for steps in (
-            3 * pipeline.policy.config.n_action_steps + 1,
-            pipeline.policy.config.n_action_steps + 1,
-        ):
-            runner.reset()
-            pipeline.policy.reset()
-            pipeline.preprocessor.reset()
-            pipeline.postprocessor.reset()
+        for steps in (3 * native.capabilities.execution_steps + 1, native.capabilities.execution_steps + 1):
+            native.reset()
+            deployed.reset()
+            queue = ActionQueue(RTCConfig(enabled=False))
             for step in range(steps):
-                observation = samples[step % len(samples)]
-                native = pipeline.postprocessor(
-                    pipeline.policy.select_action(pipeline.preprocessor(observation))
-                )
-                compare(runner.select_action(observation), native)
+                action = queue.get()
+                if action is None:
+                    record, chunk = predict(snapshots[step % len(snapshots)])
+                    queue.merge(chunk.canonical_actions, chunk.canonical_actions, 0, task="")
+                    action = queue.get()
+                    inputs = record.inputs
+                compare(deployed.select_action(inputs)[0], action)
                 schedule_steps += 1
 
-        # Replay a relocated real bundle in a process that cannot import source policies/processors.
-        relocated = output_dir / "relocated"
-        shutil.copytree(bundle.parent, relocated)
-        fixture = output_dir / "observation.npz"
-        np.savez(
-            fixture,
-            image=samples[0]["observation.image"].numpy(),
-            state=samples[0]["observation.state"].numpy(),
-        )
-        output = output_dir / "relocated_output.npy"
+        torch.save(samples[:5], output_dir / "capture_inputs.pt")
+        torch.save(references[:5], output_dir / "native_capture_actions.pt")
         subprocess.run(
             [
                 sys.executable,
-                "-c",
-                "import importlib.abc,sys\n"
-                "class BlockSources(importlib.abc.MetaPathFinder):\n"
-                " def find_spec(self,fullname,path=None,target=None):\n"
-                "  if fullname.startswith(('lerobot.policies','lerobot.processor')): raise ImportError(fullname)\n"
-                "sys.meta_path.insert(0,BlockSources())\n"
-                "import numpy as np\n"
-                "from lerobot.export.runtime import LeappRunner\n"
-                "data=np.load(sys.argv[2])\n"
-                "obs={'observation.image':data['image'],'observation.state':data['state']}\n"
-                "np.save(sys.argv[3],LeappRunner(sys.argv[1]).predict_action_chunk(obs).numpy())\n",
-                str(relocated / bundle.name),
-                str(fixture),
-                str(output),
+                str(Path(__file__).with_name("replay_bundle.py")),
+                "--bundle",
+                str(bundle),
+                "--captures",
+                str(output_dir / "capture_inputs.pt"),
+                "--references",
+                str(output_dir / "native_capture_actions.pt"),
+                "--output-dir",
+                str(output_dir / "relocated"),
             ],
             check=True,
             timeout=120,
         )
-        compare(torch.from_numpy(np.load(output)), pipeline(samples[0])["action_chunk"])
 
-        # Native closed-loop baseline. Shadow the exported chunk on each shared refill observation.
-        native_episodes = []
-        rollout_comparisons = 0
+        native_episodes, rollout_comparisons = [], 0
         for seed in range(n_episodes):
-            pipeline.policy.reset()
-            pipeline.preprocessor.reset()
-            pipeline.postprocessor.reset()
+            native.reset()
+            queue = ActionQueue(RTCConfig(enabled=False))
             raw, _ = env.reset(seed=seed)
             reward_sum, max_reward, success = 0.0, 0.0, False
             for step in range(300):
-                observation = prepare_canonical_observation(pusht_observation(raw))
-                if step % pipeline.policy.config.n_action_steps == 0:
-                    compare(runner.predict_action_chunk(observation), pipeline(observation)["action_chunk"])
+                action = queue.get()
+                if action is None:
+                    record, chunk = predict(snapshot(raw, step / 10))
+                    compare(deployed.predict_action_chunk(record.inputs), record.outputs["action_chunk"])
                     rollout_comparisons += 1
-                action = pipeline.postprocessor(
-                    pipeline.policy.select_action(pipeline.preprocessor(observation))
-                )
-                raw, reward, terminated, truncated, info = env.step(action.cpu().numpy()[0])
+                    queue.merge(chunk.canonical_actions, chunk.canonical_actions, 0, task="")
+                    action = queue.get()
+                raw, reward, terminated, truncated, info = env.step(action.cpu().numpy())
                 reward_sum += float(reward)
                 max_reward = max(max_reward, float(reward))
                 success = success or bool(info.get("is_success", terminated))
@@ -192,18 +183,19 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
             print(f"Native episode {seed + 1}/{n_episodes}", flush=True)
     finally:
         env.close()
-
-    deployed = evaluate(
+    exported = evaluate(
         LeappEvalConfig(bundle_path=bundle, output_dir=output_dir / "deployment", n_episodes=n_episodes)
     )
-    native = {
+    baseline = {
         "success_rate": float(np.mean([episode["success"] for episode in native_episodes])),
         "mean_reward_sum": float(np.mean([episode["reward_sum"] for episode in native_episodes])),
         "mean_max_reward": float(np.mean([episode["max_reward"] for episode in native_episodes])),
         "episodes": native_episodes,
     }
     report = {
-        "checkpoint": pipeline.provenance,
+        "qualified": True,
+        "checkpoint": native.export_provenance,
+        "capture_entrypoint": "lerobot.inference.policy_runner.PolicyRunner.predict",
         "torch_version": torch.__version__,
         "versions": {
             package: importlib.metadata.version(package)
@@ -230,12 +222,12 @@ def qualify(checkpoint_path: str, revision: str, output_dir: Path, n_episodes: i
         "rtol": 1e-4,
         "atol": 1e-4,
         "inplace_relu_count": sum(
-            isinstance(module, torch.nn.ReLU) and module.inplace for module in pipeline.policy.modules()
+            isinstance(module, torch.nn.ReLU) and module.inplace for module in native.policy.modules()
         ),
         "relocated_policy_free_replay": True,
         "caller_buffer_ownership": True,
-        "native": native,
-        "deployed": deployed,
+        "native": baseline,
+        "deployed": exported,
         "elapsed_seconds": time.monotonic() - started,
     }
     (output_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")

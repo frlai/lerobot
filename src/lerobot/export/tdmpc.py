@@ -12,140 +12,249 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Export TD-MPC neural calls while keeping planning and sampling in native Python."""
+"""Capture native TD-MPC calls and deploy them inside the unchanged controller."""
 
+from __future__ import annotations
+
+import inspect
 import json
+import random
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
+from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
 import numpy as np
 import torch
 from torch import nn
 
-from .exporter import export_pipeline
+from .annotations import resolve_canonical_semantics
 from .runtime import LeappRunner
-
-if TYPE_CHECKING:
-    from lerobot.policies.tdmpc.configuration_tdmpc import TDMPCConfig
-    from lerobot.policies.tdmpc.modeling_tdmpc import TDMPCTOLD, TDMPCPolicy
+from .values import clone_values, flatten_values
 
 
-class _NeuralCall:
-    def __init__(self, model: "TDMPCTOLD", operation: str, maximum_rows: int):
-        self.model, self.operation = model, operation
-        self.export_config: dict[str, Any] = {"component": "tdmpc_network", "operation": operation}
-        self.semantics: dict[str, dict[str, Any]] = {"inputs": {}, "outputs": {}}
-        if operation != "encoder":
-            self.semantics["inputs"] = {
-                name: {"axes": [{"size": (1, maximum_rows)}, None]}
-                for name in (("latent_action",) if operation in ("transition", "critics") else ("latent",))
+def _observe_native_calls(run, samples, targets, *, fields, device_type):
+    """Own representative calls while the application advances exactly once."""
+    from .capture import _restore_attribute
+
+    records = {name: [] for name in targets}
+    counts = dict.fromkeys(targets, 0)
+    observed_shapes = {name: [] for name in targets}
+
+    def observe(name, original):
+        signature = inspect.signature(original)
+
+        @wraps(original)
+        def call(*args, **kwargs):
+            counts[name] += 1
+            bound = signature.bind(*args, **kwargs)
+            values = {
+                key: value
+                for key, value in bound.arguments.items()
+                if isinstance(value, (torch.Tensor, Mapping, tuple, list))
             }
+            flat, _ = flatten_values(values)
+            shapes = {
+                key: list(value.shape) for key, value in flat.items() if isinstance(value, torch.Tensor)
+            }
+            if shapes not in observed_shapes[name]:
+                observed_shapes[name].append(shapes)
+            saved = records[name]
+            retain = len(saved) < 16 or not any(record["shapes"] == shapes for record in saved)
+            if retain:
+                record = {
+                    "args": clone_values(args),
+                    "kwargs": clone_values(kwargs),
+                    "shapes": shapes,
+                    "inference_mode": torch.is_inference_mode_enabled(),
+                    "grad_enabled": torch.is_grad_enabled(),
+                    "autocast_enabled": torch.is_autocast_enabled(device_type),
+                    "autocast_dtype": torch.get_autocast_dtype(device_type),
+                }
+            result = original(*args, **kwargs)
+            if retain:
+                published = {key: result[key] for key in fields} if name == "preprocessor" else result
+                record["result"] = clone_values(published)
+                if len(saved) < 16:
+                    saved.append(record)
+                else:
+                    # Keep every observed shape, even after a long actor rollout.
+                    duplicate = next(
+                        (
+                            i
+                            for i, item in enumerate(saved)
+                            if sum(other["shapes"] == item["shapes"] for other in saved) > 1
+                        ),
+                        None,
+                    )
+                    if duplicate is None:
+                        raise ValueError(f"More than 16 distinct native shapes for component {name!r}")
+                    saved[duplicate] = record
+            return result
 
-    def __call__(self, values: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        if self.operation == "encoder":
-            return {"latent": self.model.encode(dict(values))}
-        if self.operation in ("transition", "critics"):
-            # One candidate axis avoids claiming equality between independent LEAPP axes.
-            joint = values["latent_action"]
-            latent, action = (
-                joint[:, : self.model.config.latent_dim],
-                joint[:, self.model.config.latent_dim :],
-            )
-        else:
-            latent = values["latent"]
-        if self.operation == "transition":
-            next_latent, reward = self.model.latent_dynamics_and_reward(latent, action)
-            return {"latent": next_latent, "reward": reward}
-        if self.operation == "actor":
-            return {"action": self.model.pi(latent)}
-        if self.operation == "critics":
-            return {"values": self.model.Qs(latent, action)}
-        return {"value": self.model.V(latent)}
+        return call
+
+    with ExitStack() as stack:
+        classes = {}
+        for name, (owner, attribute) in targets.items():
+            wrapped = observe(name, getattr(owner, attribute))
+            if attribute == "__call__":
+                cls = next(cls for cls in type(owner).__mro__ if attribute in vars(cls))
+                original, dispatch = classes.setdefault(cls, (vars(cls)[attribute], {}))
+                dispatch[id(owner)] = wrapped
+            else:
+                _restore_attribute(stack, owner, attribute, wrapped)
+        for cls, (original, dispatch) in classes.items():
+
+            def processor_call(original, dispatch):
+                @wraps(original)
+                def call(instance, *args, **kwargs):
+                    selected = dispatch.get(id(instance))
+                    return (
+                        selected(*args, **kwargs)
+                        if selected is not None
+                        else original(instance, *args, **kwargs)
+                    )
+
+                return call
+
+            _restore_attribute(stack, cls, "__call__", processor_call(original, dispatch))
+        for sample in samples:
+            run(sample)
+    return records, counts, observed_shapes
 
 
-def export_tdmpc(
-    policy: "TDMPCPolicy",
-    processors: tuple[Callable, Callable],
-    observations: Sequence[Mapping[str, torch.Tensor]],
+def _export_native_tdmpc(
+    run: Callable,
+    samples: Sequence[Any],
     output_dir: str | Path,
     *,
-    backend: str = "pt2",
-    provenance: Mapping[str, Any] | None = None,
-    rtol: float = 1e-4,
-    atol: float = 1e-4,
+    context: Mapping[str, Any],
+    backend: str,
+    rtol: float,
+    atol: float,
+    config: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Export native processors and neural calls around the unchanged MPC planner.
+    """Select observed numerical methods while replaying original native inference."""
+    from .capture import capture_method
 
-    Observations use canonical keys before normalization. The encoder and
-    processors keep their fixed batch size; neural calls support bounded candidate
-    batches up to that batch size times the configured MPC sample count. Planner
-    loops, warm starts, queues, and random sampling stay native.
-    """
-    if policy.training or not observations:
-        raise ValueError("Export requires an evaluation-mode policy and nonempty observation samples.")
-    config = cast("TDMPCConfig", policy.config)
-    batch = next(iter(observations[0].values())).shape[0]
-    maximum_rows = max(3, batch * (config.n_gaussian_samples + config.n_pi_samples))
-    action_feature = config.action_feature
-    assert action_feature is not None
-    action_dim = action_feature.shape[0]
+    policy = context["policy"]
+    if policy.training or not policy.config.use_mpc:
+        raise ValueError("Native TD-MPC export requires an evaluation-mode MPC policy.")
+    components = {}
+    for attribute in dir(type(policy.model)):
+        method = getattr(policy.model, attribute)
+        boundary = getattr(method, "_export_boundary", None)
+        if boundary is not None and boundary.kind == "component":
+            components[boundary.name] = (policy.model, attribute)
+    targets = {
+        "preprocessor": (context["preprocessor"], "__call__"),
+        **components,
+        "postprocessor": (context["postprocessor"], "__call__"),
+    }
+    source_semantics = resolve_canonical_semantics(context)
+    output = Path(output_dir).resolve()
     calls = {}
-    with torch.no_grad():
-        preprocessor, postprocessor = processors
+    owner = context.get("owner")
+    device_type = getattr(owner, "_device", next(policy.parameters()).device).type
+    records, counts, observed_shapes = _observe_native_calls(
+        run,
+        samples,
+        targets,
+        fields=tuple(policy.config.input_features),
+        device_type=device_type,
+    )
+    missing = [name for name, calls_recorded in records.items() if not calls_recorded]
+    if missing:
+        raise ValueError(f"Native inference did not execute components: {missing}")
+    # Compilation preserves the application's exact state after its N callbacks.
+    torch_state, numpy_state, python_state = (
+        torch.random.get_rng_state(),
+        np.random.get_state(),
+        random.getstate(),
+    )
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None
+    try:
+        for name, target in targets.items():
+            semantics: dict[str, Any] = {}
+            if name == "preprocessor":
+                semantics = {
+                    "inputs": {f"data.{key}": value for key, value in source_semantics["inputs"].items()}
+                }
+            elif name == "postprocessor":
+                action = dict(source_semantics["outputs"].get("action_chunk", {}))
+                if action.get("axes"):
+                    action["axes"] = [action["axes"][0], *action["axes"][2:]]
+                semantics = {"outputs": {"result": action}}
+            elif name == "actor" and policy.config.n_pi_samples:
+                lower = policy.config.n_pi_samples
+                upper = lower + policy.config.n_gaussian_samples
+                semantics = {"inputs": {"z": {"axes": [{"size": (lower, upper)}, None, None]}}}
 
-        def preprocess(values):
-            batch = preprocessor(values["raw"])
-            return {key: batch[key] for key in config.input_features}
-
-        def postprocess(values):
-            return {"action": postprocessor(values["normalized_action"])}
-
-        raw_samples = [{"raw": dict(sample)} for sample in observations]
-        prepared = [preprocess(sample) for sample in raw_samples]
-        action_samples = [
-            {
-                "normalized_action": torch.full(
-                    (batch, action_dim), 0.1 * index, device=next(iter(observation.values())).device
+            def replay(record, target=target, name=name):
+                with (
+                    torch.inference_mode(record["inference_mode"]),
+                    torch.set_grad_enabled(record["grad_enabled"]),
+                    torch.autocast(
+                        device_type, enabled=record["autocast_enabled"], dtype=record["autocast_dtype"]
+                    ),
+                ):
+                    result = getattr(target[0], target[1])(
+                        *clone_values(record["args"]), **clone_values(record["kwargs"])
+                    )
+                published = (
+                    {key: result[key] for key in policy.config.input_features}
+                    if name == "preprocessor"
+                    else result
                 )
-            }
-            for index, observation in enumerate(prepared)
-        ]
-        for name, component, samples in (
-            ("preprocessor", preprocess, raw_samples),
-            ("postprocessor", postprocess, action_samples),
-        ):
-            path = export_pipeline(
-                component, samples, output_dir, name=name, backend=backend, rtol=rtol, atol=atol
+                torch.testing.assert_close(published, record["result"], rtol=rtol, atol=atol)
+
+            path = capture_method(
+                replay,
+                records[name],
+                output,
+                target=target,
+                name=name,
+                backend=backend,
+                context=context,
+                semantics=semantics,
+                output_fields=tuple(policy.config.input_features) if name == "preprocessor" else None,
+                config={
+                    "component": "tdmpc_native",
+                    "method": target[1],
+                    "capture_execution": "recorded_method_replay",
+                    "source_inference_iterations": len(samples),
+                    "source_native_calls": counts[name],
+                    "replayed_method_calls": len(records[name]),
+                    "source_observed_input_shapes": observed_shapes[name],
+                    **dict(config or {}),
+                },
+                max_cached_io=16,
+                rtol=rtol,
+                atol=atol,
             )
-            calls[name] = str(path.relative_to(Path(output_dir).resolve()))
-        latent_samples = []
-        for index, observation in enumerate(prepared):
-            latent = policy.model.encode(dict(observation))[:1].expand(3, -1).clone()
-            action = torch.linspace(-0.8, 0.8, 3 * action_dim, device=latent.device).reshape(3, action_dim)
-            latent_samples.append(
-                {"latent": latent, "latent_action": torch.cat([latent, action + index * 0.01], dim=-1)}
-            )
-        for operation in ("encoder", "transition", "actor", "critics", "value"):
-            component = _NeuralCall(policy.model, operation, maximum_rows)
-            component.export_config["provenance"] = dict(provenance or {})
-            samples = prepared if operation == "encoder" else latent_samples
-            path = export_pipeline(
-                component, samples, output_dir, name=operation, backend=backend, rtol=rtol, atol=atol
-            )
-            calls[operation] = str(path.relative_to(Path(output_dir).resolve()))
-    manifest = Path(output_dir) / "tdmpc.json"
+            calls[name] = str(path.relative_to(output))
+    finally:
+        torch.random.set_rng_state(torch_state)
+        np.random.set_state(numpy_state)
+        random.setstate(python_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+    policy.config.save_pretrained(output / "config")
+    manifest = output / "tdmpc.json"
     manifest.write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": 2,
+                "source_inference_iterations": len(samples),
+                "capture_execution": "single_native_pass_then_recorded_method_replay",
                 "components": calls,
-                "latent_dim": config.latent_dim,
-                "action_dim": action_dim,
-                "q_ensemble_size": config.q_ensemble_size,
-                "maximum_candidate_rows": maximum_rows,
-                "provenance": dict(provenance or {}),
-                "host_owns": ["planner", "warm_start", "queues", "random_sampling"],
+                "methods": {name: attribute for name, (_, attribute) in targets.items()},
+                "config": "config",
+                "provenance": dict(context.get("provenance", {})),
+                "host_owns": ["native_controller", "warm_start", "queues", "random_sampling"],
+                "unobserved": {"V": "Training-only value method is not invoked by native MPC inference."},
             },
             indent=2,
         )
@@ -154,108 +263,92 @@ def export_tdmpc(
     return manifest
 
 
-class ExportedTDMPCModel(nn.Module):
-    """Drop-in neural model for an existing inference-only ``TDMPCPolicy``.
+def _bind_method(model: nn.Module, attribute: str, runner: LeappRunner, counts: dict[str, int], name: str):
+    original = getattr(model, attribute)
+    signature = inspect.signature(original)
 
-    Assign ``policy.model = ExportedTDMPCModel(manifest)``. Native ``select_action``,
-    ``plan``, and ``estimate_value`` then invoke these exported networks without
-    changing the MPC algorithm. Stochastic actor noise and critic subsampling
-    deliberately use the same host RNG operations as the original model.
-    """
-
-    def __init__(self, manifest_path: str | Path):
-        """Load the five native LEAPP bundles referenced by the manifest."""
-        super().__init__()
-        path = Path(manifest_path)
-        self.description = json.loads(path.read_text())
-        if self.description.get("schema_version") != 1:
-            raise ValueError("Unsupported TD-MPC neural bundle schema.")
-        self.runners = {
-            name: LeappRunner(path.parent / relative)
-            for name, relative in self.description["components"].items()
-            if name not in ("preprocessor", "postprocessor")
+    @wraps(original)
+    def call(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values = {
+            key: value
+            for key, value in bound.arguments.items()
+            if isinstance(value, (torch.Tensor, Mapping, tuple, list))
         }
-        self.call_counts = dict.fromkeys(self.runners, 0)
-        device = next(iter(self.runners["encoder"]._input_devices.values()))
-        self._device_anchor = nn.Parameter(torch.empty(0, device=device), requires_grad=False)
-        self.eval()
+        static = {key: value for key, value in bound.arguments.items() if key not in values}
+        expected = runner.config.get("static_arguments", {})
+        if static != expected:
+            raise ValueError(f"Native component {name!r} received uncaptured scalar arguments: {static}")
+        counts[name] += 1
+        return runner.run(values)["result"]
 
-    def _run(self, operation: str, **values: torch.Tensor) -> dict[str, torch.Tensor]:
-        self.call_counts[operation] += 1
-        return self.runners[operation].run(values)
+    setattr(model, attribute, call)
 
-    def encode(self, observation: dict[str, torch.Tensor]) -> torch.Tensor:
-        """Encode the native planner's processed observations."""
-        self.call_counts["encoder"] += 1
-        return self.runners["encoder"].run(observation)["latent"]
 
-    def latent_dynamics_and_reward(
-        self, latent: torch.Tensor, action: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Predict next latent states and rewards for arbitrary candidate dimensions."""
-        shape = latent.shape[:-1]
-        result = self._run(
-            "transition",
-            latent_action=torch.cat([latent, action], dim=-1).reshape(
-                -1, latent.shape[-1] + action.shape[-1]
-            ),
-        )
-        return result["latent"].reshape(*shape, -1), result["reward"].reshape(shape)
+def load_tdmpc_model(manifest_path: str | Path) -> nn.Module:
+    """Bind exported learned methods to the original native TDMPCTOLD controller API.
 
-    def latent_dynamics(self, latent: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-        """Predict next latent states for the native actor rollout."""
-        return self.latent_dynamics_and_reward(latent, action)[0]
+    Native ``pi`` still owns Gaussian noise. All original learned modules are
+    removed after binding, so no eager neural weights can serve as a fallback.
+    """
+    # Deployment reuses native stochastic methods, rather than maintaining copies.
+    from lerobot.policies.tdmpc.configuration_tdmpc import TDMPCConfig
+    from lerobot.policies.tdmpc.modeling_tdmpc import TDMPCTOLD
 
-    def pi(self, latent: torch.Tensor, std: float = 0.0) -> torch.Tensor:
-        """Predict actor means and apply the native host-side Gaussian sampling."""
-        action = self._run("actor", latent=latent.reshape(-1, latent.shape[-1]))["action"]
-        action = action.reshape(*latent.shape[:-1], -1)
-        if std > 0:
-            action += torch.randn_like(action) * (torch.ones_like(action) * std)
-        return action
+    path = Path(manifest_path)
+    description = json.loads(path.read_text())
+    if description.get("schema_version") != 2:
+        raise ValueError("Native TD-MPC deployment requires manifest schema2.")
+    config = TDMPCConfig.from_pretrained(path.parent / description["config"])
+    with torch.random.fork_rng(devices=[]):
+        model = TDMPCTOLD(config)
+    runners = {
+        name: LeappRunner(path.parent / relative)
+        for name, relative in description["components"].items()
+        if name not in ("preprocessor", "postprocessor")
+    }
+    counts = dict.fromkeys(runners, 0)
+    for name, runner in runners.items():
+        _bind_method(model, description["methods"][name], runner, counts, name)
+    for attribute in tuple(model._modules):
+        delattr(model, attribute)
 
-    def V(self, latent: torch.Tensor) -> torch.Tensor:  # noqa: N802
-        """Predict state values using the exported value network."""
-        return self._run("value", latent=latent.reshape(-1, latent.shape[-1]))["value"].reshape(
-            latent.shape[:-1]
-        )
+    def unavailable_value(*args, **kwargs):
+        raise RuntimeError("V was not observed in native MPC inference and was not exported.")
 
-    def Qs(self, latent: torch.Tensor, action: torch.Tensor, return_min: bool = False) -> torch.Tensor:  # noqa: N802
-        """Evaluate the critic ensemble with native optional random subsampling."""
-        result = self._run(
-            "critics",
-            latent_action=torch.cat([latent, action], dim=-1).reshape(
-                -1, latent.shape[-1] + action.shape[-1]
-            ),
-        )["values"]
-        values = result.reshape(self.description["q_ensemble_size"], *latent.shape[:-1])
-        if return_min:
-            if len(values) > 2:
-                values = values[np.random.choice(len(values), size=2)]
-            return values.min(dim=0)[0]
-        return values
+    device = next(iter(runners["encoder"]._input_devices.values()))
+    model.register_parameter(
+        "_device_anchor", nn.Parameter(torch.empty(0, device=device), requires_grad=False)
+    )
+    for attribute, value in {
+        "V": unavailable_value,
+        "runners": runners,
+        "call_counts": counts,
+        "description": description,
+    }.items():
+        setattr(model, attribute, value)
+    return model.eval()
 
 
 class _ProcessorAdapter:
-    def __init__(self, bundle_path: Path, *, action: bool):
-        self.runner, self.action = LeappRunner(bundle_path), action
+    def __init__(self, bundle_path: Path):
+        self.runner = LeappRunner(bundle_path)
         self.call_count = 0
 
     def __call__(self, values):
         self.call_count += 1
-        if self.action:
-            return self.runner.run({"normalized_action": values})["action"]
-        return self.runner.run({"raw": values})
+        return self.runner.run({"data": values})["result"]
 
     def reset(self):
         self.runner.reset()
 
 
 def load_tdmpc_processors(manifest_path: str | Path) -> tuple[Callable, Callable]:
-    """Load exported preprocessing/action decoding without original processor code."""
+    """Load captured native processor calls with their original data/result trees."""
     path = Path(manifest_path)
     components = json.loads(path.read_text())["components"]
     return (
-        _ProcessorAdapter(path.parent / components["preprocessor"], action=False),
-        _ProcessorAdapter(path.parent / components["postprocessor"], action=True),
+        _ProcessorAdapter(path.parent / components["preprocessor"]),
+        _ProcessorAdapter(path.parent / components["postprocessor"]),
     )

@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from lerobot.export.annotations import export_boundary
 from lerobot.policies import PreTrainedPolicy, validate_trained_rtc_horizon
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
@@ -47,6 +48,24 @@ from .contracts import (
     QueryKind,
 )
 from .prediction import chunk_inference_context, predict_chunk
+
+
+def _export_context(runner: PolicyRunner) -> dict[str, Any]:
+    """Resolve source-owned inference metadata only when an exporter requests it."""
+    return {
+        "policy": runner.policy,
+        "preprocessor": runner.preprocessor,
+        "postprocessor": runner.postprocessor,
+        "features": runner.capabilities.features,
+        "action_feature": runner.capabilities.action_feature,
+        "control_fps": 1.0 / runner.capabilities.action_interval,
+        "input_format": "canonical_bchw",
+        "full_chunk": True,
+        "max_text_input": runner.max_text_input,
+        "robot_type": runner.robot_type,
+        "provenance": getattr(runner, "export_provenance", {}),
+        "descriptor": getattr(runner, "export_descriptor", None),
+    }
 
 
 class PolicyRunner:
@@ -225,6 +244,7 @@ class PolicyRunner:
         batch["robot_type"] = self.robot_type
         return batch
 
+    @export_boundary("inference", context=_export_context)
     def predict(
         self,
         observation: ObservationSnapshot,

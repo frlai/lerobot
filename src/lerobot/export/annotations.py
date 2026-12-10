@@ -20,6 +20,7 @@ import math
 import re
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from keyword import iskeyword
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -30,6 +31,42 @@ if TYPE_CHECKING:
 
 type SemanticFields = Mapping[str, Any]
 type SemanticDeclaration = SemanticFields | Callable[[Any], SemanticFields]
+
+
+@dataclass(frozen=True)
+class ExportBoundary:
+    """Passive source metadata, interpreted only by an activated export adapter."""
+
+    kind: Literal["inference", "processor", "prediction", "input", "output", "component"]
+    name: str | None = None
+    context: Callable[[Any], Mapping[str, Any]] | None = None
+
+
+def export_boundary[F: Callable[..., Any]](
+    kind: Literal["inference", "processor", "prediction", "input", "output", "component"],
+    *,
+    name: str | None = None,
+    context: Callable[[Any], Mapping[str, Any]] | None = None,
+) -> Callable[[F], F]:
+    """Mark a native callable without wrapping it, resolving metadata, or importing LEAPP.
+
+    ``inference`` identifies one native invocation; its optional context resolver
+    receives the owning instance during export. ``processor`` identifies processor
+    calls, whose pre/post roles the adapter determines from that context's exact
+    instances. ``prediction`` identifies native policy prediction for collecting
+    auxiliary outputs. ``input`` identifies a returned external value, such as
+    sampled noise. ``component`` identifies a named model-owned numerical method.
+    Ordinary calls perform no export work.
+    """
+    if kind not in {"inference", "processor", "prediction", "input", "output", "component"}:
+        raise ValueError(f"Unknown export boundary kind: {kind!r}")
+    boundary = ExportBoundary(kind, name, context)
+
+    def decorate(function: F) -> F:
+        function._export_boundary = boundary  # type: ignore[attr-defined]
+        return function
+
+    return decorate
 
 
 def export_semantics[F: Callable[..., Any]](
@@ -220,6 +257,72 @@ def discover_semantics(
         if len(shape) == 1 and names and len(names) == shape[0]:
             axes[-1] = {"kind": "element", "names": names}
         result["outputs"]["action_chunk"] = {"axes": axes}
+    return result
+
+
+def resolve_canonical_semantics(context: Mapping[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Describe native canonical processor boundaries from their available source metadata.
+
+    These are defaults for the export adapter; explicit port declarations can
+    replace them. Feature convention strings remain source metadata, rather than
+    being interpreted as physical units, quantity kinds, or coordinate frames.
+    ``canonical_bchw`` asserts the layout established by ``PolicyRunner._batch``.
+    """
+    features = tuple(context.get("features", ()))
+    action = context.get("action_feature")
+    known = (*features, action) if action is not None else features
+    fps = context.get("control_fps")
+    result = discover_semantics(context["policy"], context.get("preprocessor"), known, fps)
+    descriptor = context.get("descriptor")
+    environment = (
+        {
+            field: deepcopy(getattr(descriptor, field))
+            for field in ("sim_type", "semantics", "control_mode", "fps", "robot_type", "config")
+        }
+        if descriptor is not None
+        else {}
+    )
+
+    def source_fields(feature: Any) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        if getattr(feature, "semantics", None):
+            fields["semantics"] = feature.semantics
+        if environment:
+            fields["environment"] = deepcopy(environment)
+        if context.get("robot_type"):
+            fields["robot_type"] = context["robot_type"]
+        return fields
+
+    for feature in features:
+        fields = result["inputs"].setdefault(feature.name, {})
+        source = source_fields(feature)
+        if context.get("input_format") == "canonical_bchw" and feature.kind == "rgb":
+            fields["kind"] = "image"
+            fields["axes"] = [None, {"kind": "component", "names": ["r", "g", "b"]}, None, None]
+            source.update(layout="BCHW", range=[0.0, 1.0])
+        if source:
+            fields["extra"] = {"lerobot": source}
+
+    if action is not None:
+        fields = result["outputs"].setdefault("action_chunk", {})
+        time_axis = {"kind": "time", "period_ms": 1000.0 / fps} if fps is not None else None
+        names = list(action.names)
+        fields["axes"] = [None, time_axis, {"kind": "element", "names": names} if names else None]
+        source = source_fields(action)
+        if source:
+            fields["extra"] = {"lerobot": source}
+
+    max_characters = context.get("max_text_input")
+    if max_characters is not None:
+        if type(max_characters) is not int or max_characters <= 0:
+            raise ValueError("The native text-input character bound must be a positive integer")
+        # Python's length bound counts characters; valid UTF-8 needs up to four
+        # bytes per character. Never derive capacity from a capture sample.
+        result["inputs"]["task[0]"] = {
+            "kind": "string",
+            "axes": [None, {"size": (4 * max_characters,)}],
+            "extra": {"lerobot": {"max_characters": max_characters}},
+        }
     return result
 
 

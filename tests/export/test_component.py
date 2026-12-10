@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Native non-ACT component loading, auxiliary predictions, and export ownership."""
+"""Strict native runner loading and original non-ACT inference behavior."""
 
 import json
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -25,14 +24,13 @@ import torch
 from safetensors.torch import save_file
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
-from lerobot.export.component import ModelComponent, _cpu_processor_overrides, load_model_component
-from lerobot.export.patches import ModelPatches
+from lerobot.export.component import _cpu_processor_overrides, load_model_component, load_policy_runner
 from lerobot.export.patches.act import configure_config
+from lerobot.inference import FeatureSpec, ObservationSnapshot, PolicyRunner
 from lerobot.optim.optimizers import AdamWConfig
 from lerobot.policies.chunk import ChunkPolicySpec
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.processor import make_default_pre_post_processors
-from lerobot.scripts.lerobot_export_leapp import load_samples
 
 
 @PreTrainedConfig.register_subclass("leapp_component_fixture")
@@ -118,30 +116,40 @@ def component():
         "observation.state": {"mean": torch.tensor([1.0, -2.0]), "std": torch.tensor([2.0, 3.0])},
         "action": {"mean": torch.tensor([10.0, -20.0]), "std": torch.tensor([3.0, 4.0])},
     }
-    preprocessor, postprocessor = make_default_pre_post_processors(config, stats)
-    return ModelComponent(policy, preprocessor, postprocessor, fps=20)
+    return PolicyRunner(
+        policy,
+        *make_default_pre_post_processors(config, stats),
+        action_interval=0.05,
+        features=(FeatureSpec("observation.state", (2,), "float64", semantics="fixture-state-v1"),),
+        action_feature=FeatureSpec("action", (2,), "float32", semantics="fixture-action-v1"),
+    )
 
 
 def observation(value=0.5):
-    return {"observation.state": torch.tensor([[value, value + 1]], dtype=torch.float64)}
+    return ObservationSnapshot(
+        {"observation.state": np.array([value, value + 1], dtype=np.float64)}, 0.0, "move"
+    )
+
+
+def save_checkpoint(component, path):
+    component.policy.config._save_pretrained(path)
+    save_file(component.policy.state_dict(), path / "model.safetensors")
+    component.preprocessor.save_pretrained(path)
+    component.postprocessor.save_pretrained(path)
 
 
 @pytest.mark.parametrize("device_step", [False, True])
 def test_non_act_checkpoint_uses_native_factory_and_saved_processors(
     component, tmp_path, monkeypatch, device_step
 ):
-    """Exercise convention-based loading and native normalization without an ACT/dtype whitelist."""
+    """Round-trip real saved weights/statistics and override CUDA before processor construction."""
     from lerobot.processor import DeviceProcessorStep
 
     if not device_step:
         for pipeline in (component.preprocessor, component.postprocessor):
             pipeline.steps = [step for step in pipeline.steps if not isinstance(step, DeviceProcessorStep)]
-    component.policy.config._save_pretrained(tmp_path)
-    save_file(component.policy.state_dict(), tmp_path / "model.safetensors")
-    component.preprocessor.save_pretrained(tmp_path)
-    component.postprocessor.save_pretrained(tmp_path)
+    save_checkpoint(component, tmp_path)
     if device_step:
-        # A CPU export must override saved CUDA devices before construction.
         for filename in ("policy_preprocessor.json", "policy_postprocessor.json"):
             path = tmp_path / filename
             saved = json.loads(path.read_text())
@@ -150,21 +158,31 @@ def test_non_act_checkpoint_uses_native_factory_and_saved_processors(
                     step["config"]["device"] = "cuda"
             path.write_text(json.dumps(saved))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    loaded = load_model_component(tmp_path, fps=20)
+    loaded = load_policy_runner(
+        tmp_path,
+        fps=20,
+        features=component.capabilities.features,
+        action_feature=component.capabilities.action_feature,
+        robot_type="fixture-robot",
+    )
+    assert type(loaded) is PolicyRunner
     assert type(loaded.policy) is TinyModelPolicy
     assert loaded.policy.config.dtype == torch.float64
-    expected = component(observation())
-    actual = loaded(observation())
-    torch.testing.assert_close(actual["action_chunk"], expected["action_chunk"], rtol=0, atol=0)
     torch.testing.assert_close(
-        actual["prediction"]["observation"]["observation.state"],
-        expected["prediction"]["observation"]["observation.state"],
+        loaded.predict(observation()).canonical_actions,
+        component.predict(observation()).canonical_actions,
         rtol=0,
         atol=0,
     )
-    assert actual["action_chunk"].dtype == torch.float64
-    assert loaded.export_config["n_action_steps"] == 2
-    assert loaded.export_config["model_only"] is True
+    assert loaded.capabilities.execution_steps == 2
+    assert loaded.capabilities.prediction_steps == 3
+    assert loaded.capabilities.features is not None
+    assert loaded.capabilities.action_feature is component.capabilities.action_feature
+    assert loaded.robot_type == "fixture-robot"
+    assert loaded.export_provenance == {"checkpoint": str(tmp_path), "checkpoint_revision": None}
+    context = loaded.predict._export_boundary.context(loaded)
+    assert context["provenance"] == loaded.export_provenance
+    assert load_model_component is load_policy_runner
 
 
 def test_cpu_loader_preserves_policy_specific_processor_filenames(component, tmp_path, monkeypatch):
@@ -186,10 +204,35 @@ def test_cpu_loader_preserves_policy_specific_processor_filenames(component, tmp
         )
 
     monkeypatch.setattr("lerobot.export.component.make_pre_post_processors", custom_factory)
-    loaded = load_model_component(tmp_path)
+    loaded = load_policy_runner(tmp_path, fps=20, features=component.capabilities.features)
     torch.testing.assert_close(
-        loaded(observation())["action_chunk"], component(observation())["action_chunk"], rtol=0, atol=0
+        loaded.predict(observation()).canonical_actions,
+        component.predict(observation()).canonical_actions,
+        rtol=0,
+        atol=0,
     )
+
+
+def test_checkpoint_fallback_schema_is_generic_and_explicit_metadata_wins(component, tmp_path):
+    save_checkpoint(component, tmp_path)
+    loaded = load_policy_runner(tmp_path, fps=20)
+    feature = loaded.capabilities.features[0]
+    assert feature.shape == (2,)
+    assert feature.dtype == "float32"
+    assert feature.semantics == "checkpoint-declared-v1"
+    assert feature.names == ()
+    assert loaded.capabilities.action_feature.semantics == "checkpoint-declared-v1"
+    with pytest.raises(ValueError, match="Canonical feature names"):
+        load_policy_runner(tmp_path, fps=20, features=())
+
+
+def test_non_act_loader_preserves_strict_weights(component, tmp_path):
+    save_checkpoint(component, tmp_path)
+    state = component.policy.state_dict()
+    state.pop("linear.bias")
+    save_file(state, tmp_path / "model.safetensors")
+    with pytest.raises(RuntimeError, match="Missing key"):
+        load_policy_runner(tmp_path, fps=20)
 
 
 def test_cpu_processor_probe_preserves_hub_errors_and_revision(monkeypatch):
@@ -221,72 +264,47 @@ def test_cpu_processor_overrides_use_native_class_names_and_torch_devices(tmp_pa
     }
 
 
-def test_auxiliary_predictions_bypass_action_postprocessing(component):
-    native = component.policy.predict_action_chunk(component.preprocessor(observation()))
-    actual = component(observation())
+def test_native_record_observes_full_horizon_and_unprocessed_auxiliary_predictions(component):
+    from lerobot.export.capture import record_inference
+
+    with record_inference(component) as record:
+        result = component.predict(observation())
+    assert result.canonical_actions.shape == (2, 2)
+    assert record.outputs["action_chunk"].shape == (1, 3, 2)
+    assert record.outputs["action_chunk"].dtype == torch.float64
+    with torch.no_grad():
+        batch = component.preprocessor(component._batch(observation()))
+        native = component.policy.predict_action_chunk(batch)
+        torch.testing.assert_close(
+            record.outputs["action_chunk"], component.postprocessor(native["action"]), rtol=0, atol=0
+        )
     torch.testing.assert_close(
-        actual["action_chunk"], component.postprocessor(native["action"]), rtol=0, atol=0
-    )
-    torch.testing.assert_close(
-        actual["prediction"]["observation"]["observation.state"],
+        record.outputs["prediction"]["observation"]["observation.state"],
         native["prediction"]["observation"]["observation.state"],
         rtol=0,
         atol=0,
     )
 
 
-def test_generic_component_does_not_invent_control_timing(component):
-    untimed = ModelComponent(component.policy, component.preprocessor, component.postprocessor)
-    assert "control_fps" not in untimed.export_config
-    assert untimed.semantics["outputs"]["action_chunk"]["axes"][1] is None
-
-
-def test_explicit_inference_inputs_replay_fresh_noise(component, monkeypatch, tmp_path):
-    pytest.importorskip("leapp")
-    from lerobot.export.exporter import export_pipeline
-    from lerobot.export.runtime import LeappRunner
-
-    original = component.policy.predict_action_chunk
-
-    def predict(batch, *, noise):
-        assert "denoising_noise" not in batch
-        outputs = original(batch)
-        outputs["action"] = outputs["action"] + noise
-        return outputs
-
-    monkeypatch.setattr(component.policy, "predict_action_chunk", predict)
-    adapted = ModelComponent(
-        component.policy,
-        component.preprocessor,
-        component.postprocessor,
-        patches=ModelPatches(inference_inputs={"noise": "denoising_noise"}),
-    )
-    with pytest.raises(ValueError, match="denoising_noise"):
-        adapted(observation())
-    samples = [
-        {**observation(value), "denoising_noise": torch.full((1, 3, 2), value, dtype=torch.float64)}
-        for value in (0.0, 1.0)
-    ]
-    bundle = export_pipeline(adapted, samples, tmp_path)
-    assert "denoising_noise" in samples[0]
-    runner = LeappRunner(bundle)
-    fresh = {**observation(0.75), "denoising_noise": torch.randn(1, 3, 2, dtype=torch.float64)}
-    torch.testing.assert_close(runner.predict_action_chunk(fresh), adapted(fresh)["action_chunk"])
-    assert runner.config["inference_inputs"] == {"noise": "denoising_noise"}
-
-
 def test_native_state_reset_and_chunk_declaration(component):
     component.policy.config.use_memory = True
-    first = component(observation())["action_chunk"].clone()
+    first = component.predict(observation()).canonical_actions.clone()
     assert torch.count_nonzero(component.policy.memory)
     component.reset()
     assert torch.count_nonzero(component.policy.memory) == 0
-    torch.testing.assert_close(component(observation())["action_chunk"], first)
+    torch.testing.assert_close(component.predict(observation()).canonical_actions, first)
     component.policy.chunk_inference_spec = lambda: ChunkPolicySpec(
         prediction_steps=3, execution_steps=2, current_observation_only=False
     )
-    with pytest.raises(ValueError, match="current-observation"):
-        ModelComponent(component.policy, component.preprocessor, component.postprocessor)
+    with pytest.raises(ValueError, match="temporal observation"):
+        PolicyRunner(
+            component.policy,
+            component.preprocessor,
+            component.postprocessor,
+            action_interval=0.05,
+            features=component.capabilities.features,
+            action_feature=component.capabilities.action_feature,
+        )
 
 
 def test_config_patch_restores_checkpoint_declaration():
@@ -298,60 +316,3 @@ def test_config_patch_restores_checkpoint_declaration():
         assert config.pretrained_backbone_weights is None
         raise RuntimeError("loading failed")
     assert config.pretrained_backbone_weights == "original-weights"
-
-
-def test_component_aux_export_and_scoped_patch_cleanup(component, tmp_path):
-    """Capture native processors/auxiliary outputs and restore model patches even after failure."""
-    pytest.importorskip("leapp")
-    from lerobot.export.exporter import export_pipeline
-    from lerobot.export.runtime import LeappRunner
-
-    @contextmanager
-    def configure(current):
-        original = current.policy.configured
-        current.policy.configured = True
-        try:
-            yield
-        finally:
-            current.policy.configured = original
-
-    component.patches = ModelPatches(configure=configure)
-
-    def fail(index, transition):
-        assert component.policy.configured
-        raise RuntimeError("intentional model preparation failure")
-
-    component.preprocessor.register_before_step_hook(fail)
-    with pytest.raises(RuntimeError, match="intentional model preparation"):
-        export_pipeline(component, [observation()], tmp_path)
-    assert not component.policy.configured
-    component.preprocessor.before_step_hooks.clear()
-    bundle = export_pipeline(component, [observation(), observation(1.5)], tmp_path)
-    assert not component.policy.configured
-    runner = LeappRunner(bundle)
-    actual = runner.run(observation(0.75))
-    expected = component(observation(0.75))
-    torch.testing.assert_close(actual["action_chunk"], expected["action_chunk"], rtol=1e-4, atol=1e-4)
-    torch.testing.assert_close(
-        actual["prediction"]["observation"]["observation.state"],
-        expected["prediction"]["observation"]["observation.state"],
-        rtol=1e-4,
-        atol=1e-4,
-    )
-
-
-def test_npz_canonical_numeric_and_language_examples(tmp_path):
-    path = tmp_path / "samples.npz"
-    np.savez(
-        path,
-        **{
-            "observation.state": np.arange(8, dtype=np.float64).reshape(2, 1, 4),
-            "task": np.array([["pick cup"], ["place cup"]]),
-        },
-    )
-    samples = load_samples(path)
-    assert samples[1]["task"] == ["place cup"]
-    torch.testing.assert_close(samples[0]["observation.state"], torch.arange(4, dtype=torch.float64)[None])
-    np.savez(path, bad=np.array([{"unsafe": "object"}], dtype=object))
-    with pytest.raises(ValueError, match="Object arrays"):
-        load_samples(path)

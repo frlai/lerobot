@@ -12,60 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compatibility entry points for the original raw-simulator ACT export example."""
+"""ACT checkpoint defaults and a compatibility loader for the native PolicyRunner."""
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
 
-import torch
+from lerobot.inference import PolicyRunner
+from lerobot.utils.feature_spec import FeatureSpec
 
-from lerobot.envs.utils import prepare_canonical_observation
-from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.processor import PolicyProcessorPipeline
-
-from .component import ModelComponent, load_model_component
-from .patches import ModelPatches
+from .component import load_policy_runner
 
 DEFAULT_ACT_CHECKPOINT = "aadarshram/act_pusht"
 DEFAULT_ACT_REVISION = "864fd80821cccec9c6783e036684c46be52eda2a"
-
-
-def _prepare_raw_observation(observations: dict[str, Any]) -> dict[str, Any]:
-    arrays = {
-        name: value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
-        for name, value in observations.items()
-    }
-    return prepare_canonical_observation(arrays)
-
-
-class ACTPipeline(ModelComponent):
-    """Keep the original raw HWC input spelling while delegating model computation.
-
-    New integrations should prepare observations with LeRobot and use
-    :class:`ModelComponent` at the canonical model-facing boundary.
-    """
-
-    def __init__(
-        self,
-        policy: PreTrainedPolicy,
-        preprocessor: PolicyProcessorPipeline,
-        postprocessor: PolicyProcessorPipeline,
-        *,
-        fps: float,
-        provenance: dict[str, Any],
-        patches: ModelPatches | None = None,
-    ) -> None:
-        """Adapt only the legacy input representation around the generic component."""
-        super().__init__(
-            policy,
-            preprocessor,
-            postprocessor,
-            fps=fps,
-            prepare=_prepare_raw_observation,
-            provenance=provenance,
-            patches=patches,
-        )
-        self.export_config["input_format"] = "raw"
 
 
 def load_act_pipeline(
@@ -73,14 +31,18 @@ def load_act_pipeline(
     revision: str | None = None,
     *,
     fps: float = 10.0,
-) -> ACTPipeline:
-    """Load the native checkpoint using the original raw-input compatibility API."""
-    component = load_model_component(checkpoint, revision, fps=fps)
-    return ACTPipeline(
-        component.policy,
-        component.preprocessor,
-        component.postprocessor,
+    device: str = "cpu",
+    features: Iterable[FeatureSpec] | None = None,
+    action_feature: FeatureSpec | None = None,
+    robot_type: str = "",
+) -> PolicyRunner:
+    """Load native ACT inference; callers supply ordinary ObservationSnapshots."""
+    return load_policy_runner(
+        checkpoint,
+        revision,
+        device=device,
         fps=fps,
-        provenance=component.provenance,
-        patches=component.patches,
+        features=features,
+        action_feature=action_feature,
+        robot_type=robot_type,
     )

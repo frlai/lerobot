@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A model-owned processor/inference component, independent of rollout scheduling."""
+"""Load native policy runners for export without introducing another inference path."""
 
 from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Iterable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -27,130 +27,79 @@ import torch
 from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError
 
-from lerobot.configs import PreTrainedConfig
-from lerobot.policies.chunk import ExecutionMode
+from lerobot.configs import FeatureType, PreTrainedConfig
+from lerobot.inference import PolicyRunner
 from lerobot.policies.factory import get_policy_class, make_pre_post_processors
-from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.processor import (
-    DeviceProcessorStep,
-    PolicyProcessorPipeline,
-    policy_output_to_transition,
-    transition_to_policy_action,
-    transition_to_prediction,
-)
+from lerobot.processor import DeviceProcessorStep, PolicyProcessorPipeline
 from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
+from lerobot.utils.feature_spec import FeatureSpec
 
-from .annotations import discover_semantics
-from .patches import ModelPatches, get_model_patches
+from .patches import get_model_patches
+
+_CHECKPOINT_CONVENTION = "checkpoint-declared-v1"
 
 
-class ModelComponent:
-    """Execute native preprocessing, direct chunk inference, and action postprocessing.
+def _checkpoint_features(config: PreTrainedConfig) -> tuple[FeatureSpec, ...]:
+    """Declare a fallback raw snapshot schema from checkpoint feature shapes.
 
-    Inputs have already undergone LeRobot's ordinary observation preparation:
-    canonical keys, float BCHW images, state tensors, and task fields. ``prepare``
-    is an explicit compatibility boundary for callers using another representation.
-    Playback, controller dispatch, and observation acquisition remain with LeRobot.
-    The policy author's ``chunk_inference_spec`` declares that its canonical
-    processor pair supports full chunks. A caller supplying a different pair
-    must qualify that behavior; layout checks alone cannot prove it. Model-owned
-    memory needs state discovery and explicit bindings before export.
+    Native runner RGB observations are HWC uint8. Numeric PolicyFeatures normally
+    omit a dtype, so the fallback explicitly chooses canonical float32. Callers
+    with dataset or environment metadata should pass their original FeatureSpecs.
     """
-
-    def __init__(
-        self,
-        policy: PreTrainedPolicy,
-        preprocessor: PolicyProcessorPipeline,
-        postprocessor: PolicyProcessorPipeline,
-        *,
-        fps: float | None = None,
-        prepare: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-        provenance: Mapping[str, Any] | None = None,
-        patches: ModelPatches | None = None,
-    ) -> None:
-        """Honor the policy author's direct-chunk contract and declare export ownership."""
-        if fps is not None and (isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0):
-            raise ValueError("The control rate must be finite and positive")
-        self.chunk_spec = policy.chunk_inference_spec()
-        if not self.chunk_spec.current_observation_only or ExecutionMode.CHUNK not in self.chunk_spec.modes:
-            raise ValueError("ModelComponent requires the policy's declared current-observation chunk mode")
-        self.policy = policy
-        self.preprocessor = preprocessor
-        self.postprocessor = postprocessor
-        self.prepare = prepare
-        self.provenance = dict(provenance or {})
-        self.patches = patches if patches is not None else get_model_patches(policy.config.type)
-        self.inference_inputs = dict(self.patches.inference_inputs)
-        self.export_config: dict[str, Any] = {
-            "action_output": "action_chunk",
-            "n_action_steps": self.chunk_spec.execution_steps,
-            "provenance": self.provenance,
-            "model_only": True,
-            "input_format": "canonical",
-        }
-        if fps is not None:
-            self.export_config["control_fps"] = fps
-        self.semantics = discover_semantics(policy, preprocessor, fps=fps)
-        if self.inference_inputs:
-            self.export_config["inference_inputs"] = self.inference_inputs
-
-    @property
-    def _leapp_deployment(self) -> dict[str, Any]:
-        """Read the public configuration through the original integration spelling."""
-        return self.export_config
-
-    @property
-    def _leapp_semantics(self) -> dict[str, Any]:
-        """Read the public semantics through the original integration spelling."""
-        return self.semantics
-
-    @torch.no_grad()
-    def __call__(self, observations: dict[str, Any]) -> dict[str, Any]:
-        """Run the existing native inference path and preserve auxiliary predictions."""
-        inputs = dict(self.prepare(observations) if self.prepare is not None else observations)
-        missing = set(self.inference_inputs.values()) - inputs.keys()
-        if missing:
-            raise ValueError(f"Model inference requires external inputs: {sorted(missing)}")
-        inference_kwargs = {name: inputs[key] for name, key in self.inference_inputs.items()}
-        for key in set(self.inference_inputs.values()):
-            inputs.pop(key)
-        batch = self.preprocessor(inputs)
-        transition = policy_output_to_transition(self.policy.predict_action_chunk(batch, **inference_kwargs))
-        actions = transition_to_policy_action(transition)
-        if actions.ndim != 3 or actions.shape[1] != self.chunk_spec.prediction_steps:
-            raise ValueError(
-                "Policy action chunk does not match its declared [batch, prediction_steps, action] layout"
+    features = []
+    for name, feature in (config.input_features or {}).items():
+        shape = tuple(feature.shape)
+        visual = feature.type == FeatureType.VISUAL
+        if visual:
+            if len(shape) != 3 or shape[0] != 3:
+                raise ValueError(f"Checkpoint RGB feature {name!r} must have CHW shape with three channels")
+            shape = (shape[1], shape[2], shape[0])
+        features.append(
+            FeatureSpec(
+                name,
+                shape,
+                "uint8" if visual else str(getattr(feature, "dtype", "float32")).removeprefix("torch."),
+                kind="rgb" if visual else "tensor",
+                names=tuple(getattr(feature, "names", None) or ()),
+                semantics=getattr(feature, "semantics", None) or _CHECKPOINT_CONVENTION,
             )
-        canonical = self.postprocessor(actions)
-        if (
-            not isinstance(canonical, torch.Tensor)
-            or canonical.ndim != 3
-            or canonical.shape[:2] != actions.shape[:2]
-        ):
-            raise ValueError(
-                "The native postprocessor must preserve the declared action chunk batch and horizon"
-            )
-        outputs: dict[str, Any] = {"action_chunk": canonical}
-        prediction = transition_to_prediction(transition)
-        if prediction:
-            outputs["prediction"] = prediction
-        return outputs
-
-    def reset(self) -> None:
-        """Reset native model-owned session state without implementing playback."""
-        self.policy.reset()
-        self.preprocessor.reset()
-        self.postprocessor.reset()
+        )
+    return tuple(features)
 
 
-def load_model_component(
+def _checkpoint_action(config: PreTrainedConfig) -> FeatureSpec:
+    """Keep the checkpoint's known command order without guessing physical quantities."""
+    feature = config.action_feature
+    if feature is None:
+        raise ValueError("A native runner requires a checkpoint action feature")
+    return FeatureSpec(
+        "action",
+        tuple(feature.shape),
+        "float32",
+        names=tuple(getattr(config, "action_feature_names", None) or getattr(feature, "names", None) or ()),
+        semantics=getattr(feature, "semantics", None) or _CHECKPOINT_CONVENTION,
+    )
+
+
+def load_policy_runner(
     checkpoint: str | Path,
     revision: str | None = None,
     *,
     device: str = "cpu",
-    fps: float | None = None,
-) -> ModelComponent:
-    """Strictly load the native policy class and saved processors from one revision."""
+    fps: float,
+    features: Iterable[FeatureSpec] | None = None,
+    action_feature: FeatureSpec | None = None,
+    robot_type: str = "",
+    descriptor: Any = None,
+) -> PolicyRunner:
+    """Strictly load checkpoint weights and saved processors into the native runner.
+
+    ``fps`` is required because a checkpoint's numerical shapes do not establish
+    its deployment control rate. Explicit source FeatureSpecs take precedence over
+    the generic checkpoint-shape fallback. Inference remains ``runner.predict``.
+    """
+    if fps is None or isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("The control rate must be finite and positive")
     source = str(checkpoint)
     resolved_revision = revision
     if not Path(source).is_dir() and not (revision and re.fullmatch(r"[0-9a-f]{40}", revision)):
@@ -184,14 +133,25 @@ def load_model_component(
         if isinstance(step, DeviceProcessorStep):
             step.device = device
             step.__post_init__()
-    return ModelComponent(
+    runner = PolicyRunner(
         policy,
         preprocessor,
         postprocessor,
-        fps=fps,
-        provenance={"checkpoint": source, "checkpoint_revision": resolved_revision},
-        patches=patches,
+        action_interval=1.0 / fps,
+        features=tuple(features) if features is not None else _checkpoint_features(config),
+        action_feature=action_feature if action_feature is not None else _checkpoint_action(config),
+        robot_type=robot_type,
     )
+    runner.export_provenance = {  # type: ignore[attr-defined]
+        "checkpoint": source,
+        "checkpoint_revision": resolved_revision,
+    }
+    runner.export_descriptor = descriptor  # type: ignore[attr-defined]
+    return runner
+
+
+# Compatibility spelling; the returned object is always the native PolicyRunner.
+load_model_component = load_policy_runner
 
 
 def _cpu_processor_overrides(source: str, filename: str, revision: str | None) -> dict[str, Any] | None:

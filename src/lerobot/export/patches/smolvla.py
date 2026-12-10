@@ -19,12 +19,9 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 import torch
-
-from lerobot.processor import NewLineTaskProcessorStep
 
 from ._processors import processor_cache_context
 
@@ -49,22 +46,19 @@ def _append_newline(text: Any, *, replacement: str, count: int, flags: int) -> A
 
 def make_function_patches(component: Any) -> tuple[FunctionPatch, ...]:
     """Build the optional public regex adapter only when an export session starts."""
-    from leapp import regex_sub_patch
+    from leapp import FunctionPatch, regex_sub_patch
 
-    return (regex_sub_patch({r"\n?$": _append_newline}),)
+    from lerobot.processor import newline_task_processor
+
+    return (
+        FunctionPatch(newline_task_processor, "_ensure_task_newline", _ensure_task_newline),
+        regex_sub_patch({r"\n?$": _append_newline}),
+    )
 
 
-def _newline_complementary_data(data: dict[str, Any]) -> dict[str, Any]:
+def _ensure_task_newline(task: str) -> str:
     """Preserve native trailing-newline behavior without branching on live text."""
-    task = data.get("task")
-    if task is None:
-        return data
-    result = dict(data)
-    if isinstance(task, str):
-        result["task"] = re.sub(r"\n?$", "\n", task, count=1)
-    elif isinstance(task, list) and all(isinstance(text, str) for text in task):
-        result["task"] = [re.sub(r"\n?$", "\n", text, count=1) for text in task]
-    return result
+    return re.sub(r"\n?$", "\n", task, count=1)
 
 
 @contextmanager
@@ -80,21 +74,6 @@ def configure_config(config: Any) -> Iterator[None]:
 
 @contextmanager
 def configure(component: Any) -> Iterator[None]:
-    """Scope the live-text adaptation and release captured processor caches afterward."""
-    from leapp import ExportManager
-
-    processor_type: Any = NewLineTaskProcessorStep
-    original = processor_type.complementary_data
-
-    @wraps(original)
-    def complementary_data(step: NewLineTaskProcessorStep, data: dict[str, Any]) -> dict[str, Any]:
-        if not ExportManager.is_interpret_graph_enabled():
-            return original(step, data)
-        return _newline_complementary_data(data)
-
+    """Release captured processor caches and restore their previous objects afterward."""
     with processor_cache_context(component):
-        processor_type.complementary_data = complementary_data
-        try:
-            yield
-        finally:
-            processor_type.complementary_data = original
+        yield

@@ -17,35 +17,122 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
-from examples.leapp.qualify_pi05 import fresh_cases, make_noise, model_inputs, serving_contract
-from lerobot.configs import FeatureType, PolicyFeature
+from examples.leapp import qualify_pi05
+from examples.leapp.qualify_pi05 import (
+    check_chunk_postprocessing,
+    fresh_cases,
+    native_record,
+    observation_snapshot,
+    serving_contract,
+)
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.inference import PolicyRunner
+from lerobot.policies.chunk import ChunkPolicySpec
+from lerobot.policies.common import flow_matching
+from lerobot.processor import (
+    NormalizerProcessorStep,
+    PolicyProcessorPipeline,
+    UnnormalizerProcessorStep,
+    batch_to_transition,
+    policy_action_to_transition,
+    transition_to_batch,
+    transition_to_policy_action,
+)
 from lerobot.utils.feature_spec import FeatureSpec
 
 
-def test_simulation_inputs_keep_raw_task_and_explicit_seeded_noise():
-    config = SimpleNamespace(chunk_size=4, max_action_dim=3)
+def test_simulation_inputs_keep_raw_values_and_native_rng_seeds():
     raw = {
         "observation.images.image": np.full((1, 4, 5, 3), 128, np.uint8),
         "observation.state": np.zeros((1, 8), np.float32),
     }
-    noise = make_noise(config, 1000)
-    torch.testing.assert_close(noise, make_noise(config, 1000), rtol=0, atol=0)
-    assert not torch.equal(noise, make_noise(config, 1001))
-    sample = model_inputs(raw, "pick_up the bowl\n", noise)
-    assert sample["task"] == ["pick_up the bowl\n"]
-    assert sample["observation.images.image"].shape == (1, 3, 4, 5)
-    torch.testing.assert_close(sample["observation.images.image"], torch.full((1, 3, 4, 5), 128 / 255))
-    cases = fresh_cases(sample, config)
+    sample = observation_snapshot(raw, "pick_up the bowl\n")
+    assert sample.task == "pick_up the bowl\n"
+    assert sample.features["observation.images.image"].shape == (4, 5, 3)
+    assert sample.features["observation.images.image"].dtype == np.uint8
+    cases = fresh_cases(sample)
     assert len(cases) == 20
-    assert cases["prompt"]["task"] != cases["held_out"]["task"]
-    torch.testing.assert_close(cases["state"]["observation.state"][:, :3], torch.full((1, 3), 0.01))
-    torch.testing.assert_close(sample["observation.state"], torch.zeros(1, 8))
-    torch.testing.assert_close(cases["prompt"]["noise"], cases["held_out"]["noise"], rtol=0, atol=0)
-    assert not torch.equal(cases["noise"]["noise"], cases["held_out"]["noise"])
-    cases["held_out"]["noise"].zero_()
-    torch.testing.assert_close(noise, make_noise(config, 1000), rtol=0, atol=0)
+    assert cases["prompt"][0].task != cases["held_out"][0].task
+    np.testing.assert_allclose(cases["state"][0].features["observation.state"][:3], 0.01)
+    np.testing.assert_array_equal(sample.features["observation.state"], 0)
+    assert cases["prompt"][1] == cases["held_out"][1]
+    assert cases["noise"][1] != cases["held_out"][1]
+    assert cases["image"][0].features["observation.images.image"].dtype == np.uint8
+    assert "noise" not in sample.features
+    raw["observation.images.image"].fill(0)
+    np.testing.assert_array_equal(sample.features["observation.images.image"], 128)
+
+
+def test_native_record_preserves_rng_and_full_chunk_before_playback_slicing():
+    action = PolicyFeature(type=FeatureType.ACTION, shape=(3,))
+    preprocessor = PolicyProcessorPipeline(
+        steps=[
+            NormalizerProcessorStep(
+                features={"observation.state": PolicyFeature(type=FeatureType.STATE, shape=(8,))},
+                norm_map={FeatureType.STATE: NormalizationMode.MEAN_STD},
+                stats={"observation.state": {"mean": torch.ones(8), "std": torch.full((8,), 2.0)}},
+            )
+        ],
+        to_transition=batch_to_transition,
+        to_output=transition_to_batch,
+    )
+    postprocessor = PolicyProcessorPipeline(
+        steps=[
+            UnnormalizerProcessorStep(
+                features={"action": action},
+                norm_map={FeatureType.ACTION: NormalizationMode.MEAN_STD},
+                stats={"action": {"mean": torch.ones(3), "std": torch.full((3,), 3.0)}},
+            )
+        ],
+        to_transition=policy_action_to_transition,
+        to_output=transition_to_policy_action,
+    )
+    predicted = []
+
+    def predict(batch):
+        noise = flow_matching.sample_noise((1, 4, 3), "cpu")
+        result = noise + batch["observation.state"][:, None, :3]
+        predicted.append(result.clone())
+        return result
+
+    policy = SimpleNamespace(
+        config=SimpleNamespace(device="cpu", action_feature=action),
+        chunk_inference_spec=lambda: ChunkPolicySpec(4, 2),
+        supports_text_generation=lambda: False,
+        validate_chunk_input_features=lambda features: None,
+        predict_action_chunk=predict,
+        reset=lambda: None,
+    )
+    host = PolicyRunner(
+        policy,
+        preprocessor,
+        postprocessor,
+        action_interval=0.1,
+        features=(FeatureSpec("observation.state", (8,), "float32", semantics="test state"),),
+        action_feature=FeatureSpec("action", (3,), "float32", semantics="test action"),
+    )
+    snapshot = observation_snapshot({"observation.state": np.zeros((1, 8), np.float32)}, "pick cup")
+    torch.manual_seed(1234)
+    expected_noise = flow_matching.sample_noise((1, 4, 3), "cpu")
+    expected_next_draw = torch.rand(3)
+    original = type(preprocessor).__call__
+    record, prediction = native_record(host, snapshot, 1234)
+    assert len(predicted) == 1
+    assert type(preprocessor).__call__ is original
+    assert "noise" not in snapshot.features
+    torch.testing.assert_close(record.inputs["noise"], expected_noise, rtol=0, atol=0)
+    torch.testing.assert_close(torch.rand(3), expected_next_draw, rtol=0, atol=0)
+    assert record.outputs["action_chunk"].shape == (1, 4, 3)
+    assert prediction.canonical_actions.shape == (2, 3)
+    torch.testing.assert_close(record.outputs["action_chunk"], postprocessor(predicted[0]), rtol=0, atol=0)
+    torch.testing.assert_close(
+        record.outputs["action_chunk"][0, :2], prediction.canonical_actions, rtol=0, atol=0
+    )
+    check_chunk_postprocessing(host, snapshot)
+    assert not postprocessor.before_step_hooks
 
 
 def test_serving_schema_excludes_internal_camera_padding_and_preserves_original_config():
@@ -72,3 +159,43 @@ def test_serving_schema_excludes_internal_camera_padding_and_preserves_original_
     assert features[-1].name == "noise"
     assert features[-1].shape == (50, 32)
     assert serving.input_features[image] is not config.input_features[image]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_relocated_replay_restores_source_device_on_success_and_failure(tmp_path, monkeypatch, fail):
+    """Exercise driver ownership with a fake CUDA device, without allocating GPU storage."""
+
+    class Policy:
+        parameter = SimpleNamespace(device=torch.device("cuda"))
+        moves = []
+
+        def parameters(self):
+            yield self.parameter
+
+        def to(self, *, device):
+            self.moves.append(torch.device(device))
+            self.parameter.device = torch.device(device)
+
+    policy = Policy()
+    error = RuntimeError("isolated replay failed")
+
+    def replay(*args, **kwargs):
+        assert policy.parameter.device.type == "cpu"
+        assert kwargs["check"] is True
+        if fail:
+            raise error
+        (tmp_path / "relocated").mkdir()
+        (tmp_path / "relocated" / "report.json").write_text('{"passed": true}')
+
+    monkeypatch.setattr(qualify_pi05.subprocess, "run", replay)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    if fail:
+        with pytest.raises(RuntimeError, match="isolated replay failed") as raised:
+            qualify_pi05.relocated_replay("policy.yaml", tmp_path, 1e-4, 1e-4, source_policy=policy)
+        assert raised.value is error
+    else:
+        assert qualify_pi05.relocated_replay("policy.yaml", tmp_path, 1e-4, 1e-4, source_policy=policy) == {
+            "passed": True
+        }
+    assert policy.moves == [torch.device("cpu"), torch.device("cuda")]
+    assert policy.parameter.device.type == "cuda"

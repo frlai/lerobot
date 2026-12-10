@@ -27,11 +27,10 @@ import torch
 
 from lerobot.configs import parser
 from lerobot.envs import EnvConfig, PushtEnvConfig, make_task_env
-from lerobot.envs.utils import prepare_canonical_observation
 from lerobot.export.act import DEFAULT_ACT_CHECKPOINT, DEFAULT_ACT_REVISION
-from lerobot.export.annotations import discover_semantics
-from lerobot.export.component import load_model_component
+from lerobot.export.component import load_policy_runner
 from lerobot.export.exporter import discover_component, export_pipeline
+from lerobot.inference import ObservationSnapshot
 from lerobot.utils.utils import init_logging
 
 
@@ -50,6 +49,7 @@ class LeappExportConfig:
     rtol: float = 1e-4
     atol: float = 1e-4
     discover_only: bool = False
+    iterations: int = 5
 
     def __post_init__(self) -> None:
         """Pin the example checkpoint without applying its revision to other models."""
@@ -60,7 +60,7 @@ class LeappExportConfig:
 def load_samples(path: Path) -> list[dict[str, Any]]:
     """Read safe NPZ examples with one leading sample dimension per external key.
 
-    Numeric arrays contain canonical model-facing values, including float BCHW
+    Numeric arrays contain native observation values, including HWC uint8
     images. Unicode/string arrays become ordinary Python strings/lists; object
     arrays and pickled values are never loaded.
     """
@@ -88,9 +88,21 @@ def load_samples(path: Path) -> list[dict[str, Any]]:
 def export_main(cfg: LeappExportConfig) -> Path:
     """Export the model component or write its input/output/state discovery template."""
     fps = cfg.fps if cfg.samples_path is not None else cfg.env.fps
-    component = load_model_component(cfg.checkpoint_path, cfg.revision, device=cfg.device, fps=fps)
+    if fps is None:
+        raise ValueError("An explicit control rate is required; supply --fps for observation samples")
     if cfg.samples_path is not None:
-        samples = load_samples(cfg.samples_path)
+        runner = load_policy_runner(cfg.checkpoint_path, cfg.revision, device=cfg.device, fps=fps)
+        samples = []
+        for index, batch in enumerate(load_samples(cfg.samples_path)):
+            task = batch.get("task", "")
+            if isinstance(task, list):
+                if len(task) != 1:
+                    raise ValueError("The native runner requires one task per observation")
+                task = task[0]
+            features = {
+                feature.name: np.asarray(batch[feature.name]) for feature in runner.capabilities.features
+            }
+            samples.append(ObservationSnapshot(features, index / fps, task))
     else:
         if not isinstance(cfg.env, PushtEnvConfig):
             raise ValueError(
@@ -98,25 +110,37 @@ def export_main(cfg: LeappExportConfig) -> Path:
             )
         env = make_task_env(cfg.env, n_envs=1)
         try:
-            # Observation preparation remains LeRobot-owned, outside the exported model component.
-            samples = [prepare_canonical_observation(env.reset(seed=seed)[0]) for seed in range(5)]
-            component.semantics = discover_semantics(
-                component.policy,
-                component.preprocessor,
-                features=(*env.descriptor.features, env.descriptor.action_feature),
+            runner = load_policy_runner(
+                cfg.checkpoint_path,
+                cfg.revision,
+                device=cfg.device,
                 fps=fps,
+                features=env.descriptor.features,
+                action_feature=env.descriptor.action_feature,
+                robot_type=env.descriptor.robot_type,
+                descriptor=env.descriptor,
             )
-            component.provenance["environment_semantics"] = env.descriptor.semantics
+            samples = []
+            for seed in range(cfg.iterations):
+                raw, _ = env.reset(seed=seed)
+                features = {feature.name: raw[feature.name][0] for feature in env.descriptor.features}
+                samples.append(ObservationSnapshot(features, seed / fps, env.latest.task[0]))
         finally:
             env.close()
     if cfg.discover_only:
-        report = discover_component(component, samples)
+        report = discover_component(runner.predict, samples)
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         template = cfg.output_dir / "template.json"
         template.write_text(json.dumps(report, indent=2) + "\n")
         return template
     return export_pipeline(
-        component, samples, cfg.output_dir, backend=cfg.backend, rtol=cfg.rtol, atol=cfg.atol
+        runner.predict,
+        samples,
+        cfg.output_dir,
+        backend=cfg.backend,
+        rtol=cfg.rtol,
+        atol=cfg.atol,
+        iterations=cfg.iterations,
     )
 
 

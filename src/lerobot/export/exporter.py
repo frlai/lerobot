@@ -18,7 +18,7 @@ import gc
 import math
 import re
 import shutil
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
@@ -31,6 +31,7 @@ import yaml
 from lerobot.utils.import_utils import _leapp_available, require_package
 
 from .annotations import semantic_descriptions
+from .patches._processors import processor_cache_context
 from .state import StateBinding, discover_states
 from .values import clone_values, describe_values, flatten_values, unflatten_values
 
@@ -48,11 +49,30 @@ def _merge_items(target: dict[str, Any], incoming: dict[str, Any]) -> None:
             raise ValueError(f"Model IO path is already registered: {name!r}")
 
 
-def discover_component(component: Any, samples: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+def discover_component(component: Any, samples: Iterable[Any]) -> dict[str, Any]:
     """Template an existing model component without introducing a second inference path."""
+    from .capture import inference_entrypoint, record_inference
+
     batches = list(samples)
     if not batches:
         raise ValueError("At least one discovery sample is required")
+    entrypoint = inference_entrypoint(component)
+    if entrypoint is not None:
+        owner = getattr(entrypoint, "__self__", None)
+        if owner is None:
+            raise ValueError("Native discovery requires an existing runner or its bound inference method")
+        owner.reset()
+        try:
+            with record_inference(entrypoint) as record:
+                entrypoint(batches[0])
+            native_template: dict[str, Any] = {
+                "inputs": describe_values(record.inputs),
+                "outputs": describe_values(record.outputs),
+            }
+        finally:
+            owner.reset()
+        native_template["states"] = discover_states(entrypoint, batches)
+        return native_template
     reset = getattr(component, "reset", lambda: None)
     reset()
     try:
@@ -129,6 +149,7 @@ class ExportSession:
         if self.bundle_path.parent.exists():
             raise FileExistsError(f"Export directory already exists: {self.bundle_path.parent}")
         try:
+            self._stack.enter_context(processor_cache_context(self.component))
             configure = getattr(self._patches, "configure", None)
             self._stack.enter_context(configure(self.component) if configure else nullcontext())
             functions = getattr(self._patches, "functions", ())
@@ -163,10 +184,16 @@ class ExportSession:
                         allow_unregistered_ports=True,
                     )
             return self
-        except BaseException:
-            if leapp.ExportManager.is_interpret_graph_enabled():
-                leapp.stop()
-            self._restore()
+        except BaseException as error:
+            try:
+                if leapp.ExportManager.is_interpret_graph_enabled():
+                    leapp.stop()
+            except BaseException as stop_error:
+                error.add_note(f"Stopping export capture also failed: {stop_error}")
+            try:
+                self._restore()
+            except BaseException as restore_error:
+                error.add_note(f"Restoring export state also failed: {restore_error}")
             self._remove_incomplete()
             raise
 
@@ -244,11 +271,26 @@ class ExportSession:
         _merge_items(self._output_items, tree["items"])
 
     def _restore(self) -> None:
+        failure: BaseException | None = None
         with torch.no_grad():
             for state, value, snapshot in self._original_states:
-                value.copy_(snapshot)
-                state.setter(value)
-        self._stack.close()
+                try:
+                    value.copy_(snapshot)
+                    state.setter(value)
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+                    else:
+                        failure.add_note(f"Restoring another bound state also failed: {error}")
+        try:
+            self._stack.close()
+        except BaseException as error:
+            if failure is None:
+                failure = error
+            else:
+                failure.add_note(f"Closing export contexts also failed: {error}")
+        if failure is not None:
+            raise failure
 
     def _remove_incomplete(self) -> None:
         if self.bundle_path.parent.exists():
@@ -256,6 +298,7 @@ class ExportSession:
 
     def __exit__(self, exc_type, exc, traceback) -> None:
         """Restore source objects and compile only completed successful captures."""
+        failure = exc
         try:
             leapp.stop()
             if exc_type is not None:
@@ -312,12 +355,18 @@ class ExportSession:
                 }
             description["pipeline"]["configs"]["lerobot"] = metadata
             self.bundle_path.write_text(yaml.safe_dump(description, sort_keys=False))
-        except BaseException:
+        except BaseException as error:
+            failure = error
             self._remove_incomplete()
             raise
         finally:
             try:
-                self._restore()
+                try:
+                    self._restore()
+                except BaseException as restore_error:
+                    if failure is None:
+                        raise
+                    failure.add_note(f"Restoring export state also failed: {restore_error}")
             finally:
                 self._pending_outputs.clear()
                 self._input_values.clear()
@@ -330,9 +379,9 @@ class ExportSession:
 
 
 def export_pipeline(
-    pipeline: Callable[[dict[str, Any]], Mapping[str, Any]],
-    samples: Iterable[Mapping[str, Any]],
-    output_dir: str | Path,
+    pipeline: Any,
+    samples: Iterable[Any] | None = None,
+    output_dir: str | Path | None = None,
     *,
     name: str = "policy",
     backend: str = "onnx",
@@ -340,9 +389,40 @@ def export_pipeline(
     states: Iterable[StateBinding] = (),
     rtol: float = 1e-4,
     atol: float = 1e-4,
+    iterations: int | None = None,
+    objects: Iterable[Any] = (),
 ) -> Path:
-    """Export a whole model component; use ExportSession for distributed input/output hooks."""
-    batches = list(samples)
+    """Capture an existing native inference entry point or a numerical callable."""
+    from .capture import capture_inference, inference_entrypoint
+
+    if output_dir is None:
+        raise ValueError("An output_dir is required")
+    sources = [entry for target in (pipeline, *objects) if (entry := inference_entrypoint(target))]
+    sources = list({id(getattr(entry, "__self__", entry)): entry for entry in sources}.values())
+    if len(sources) > 1:
+        raise ValueError("Export one native inference owner at a time")
+    entrypoint = sources[0] if sources else None
+    if entrypoint is not None:
+        return capture_inference(
+            pipeline if callable(pipeline) else entrypoint,
+            samples,
+            output_dir,
+            name=name,
+            backend=backend,
+            iterations=iterations,
+            config=config,
+            states=states,
+            rtol=rtol,
+            atol=atol,
+            source=entrypoint,
+        )
+    if samples is None:
+        raise ValueError("Supply input samples or a native inference entry point")
+    if iterations is not None and (isinstance(iterations, bool) or iterations < 1):
+        raise ValueError("iterations must be a positive integer")
+    from itertools import islice
+
+    batches = list(islice(samples, iterations))
     if not batches:
         raise ValueError("At least one capture sample is required")
     deployment = (

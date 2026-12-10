@@ -238,7 +238,7 @@ def test_fixed_feedback_replays_and_invalidation_preserves_model_state(tmp_path)
 
 @pytest.mark.parametrize("custom_spec", [False, True])
 def test_native_policy_runner_and_queue_accept_exported_model_component(tmp_path, custom_spec):
-    from lerobot.export.component import ModelComponent
+    from lerobot.export.capture import record_inference
     from lerobot.inference import ExecutionMode, PolicyRunner
     from lerobot.policies.chunk import ChunkPolicySpec
     from lerobot.policies.rtc.action_queue import ActionQueue
@@ -247,7 +247,6 @@ def test_native_policy_runner_and_queue_accept_exported_model_component(tmp_path
     from tests.inference.policy_helpers import (
         ConformingPolicy,
         observation as snapshot,
-        processors,
         runner_for,
         tiny_config,
     )
@@ -270,12 +269,8 @@ def test_native_policy_runner_and_queue_accept_exported_model_component(tmp_path
 
     source_policy = SourcePolicy(tiny_config())
     source_runner = runner_for(source_policy)
-    component = ModelComponent(source_policy, *processors(source_policy.config))
-    samples = [
-        {"observation.state": torch.ones(1, 3) * value, "observation.environment_state": torch.zeros(1, 3)}
-        for value in (1, 2, 3)
-    ]
-    path = export_pipeline(component, samples, tmp_path)
+    samples = [snapshot(value) for value in (1, 2, 3)]
+    path = export_pipeline(source_runner.predict, samples, tmp_path)
     model = LeappRunner(path)
     exported_policy = model.as_policy(source_policy.config)
     exported_runner = PolicyRunner(
@@ -303,7 +298,9 @@ def test_native_policy_runner_and_queue_accept_exported_model_component(tmp_path
         retains_session_state=False,
     )
     assert not exported_policy.training
-    model.select_action(samples[0])
+    with record_inference(source_runner) as record:
+        source_runner.predict(samples[0])
+    model.select_action(record.inputs)
     exported_runner.reset(full=False)
     assert exported_policy.count_queued_actions() == 0
     exported_runner.reset()
@@ -311,7 +308,6 @@ def test_native_policy_runner_and_queue_accept_exported_model_component(tmp_path
 
 def test_identity_processors_preserve_noise_through_policy_runner_and_queue(tmp_path):
     from lerobot.configs.types import FeatureType, PolicyFeature
-    from lerobot.export.component import ModelComponent
     from lerobot.inference import ExecutionMode, FeatureSpec, ObservationSnapshot, PolicyRunner
     from lerobot.policies.rtc.action_queue import ActionQueue
     from lerobot.policies.rtc.configuration_rtc import RTCConfig
@@ -332,29 +328,44 @@ def test_identity_processors_preserve_noise_through_policy_runner_and_queue(tmp_
     config = tiny_config()
     config.input_features["noise"] = PolicyFeature(type=FeatureType.STATE, shape=(8, 3))
     source = SourcePolicy(config)
-    component = ModelComponent(source, *make_identity_processors())
-    samples = [
-        {
-            "observation.state": torch.full((1, 3), float(value)),
-            "noise": torch.arange(24, dtype=torch.float32).reshape(1, 8, 3) * value,
-        }
-        for value in (1, 2, 3)
-    ]
-    artifact = LeappRunner(export_pipeline(component, samples, tmp_path))
     features = tuple(
         FeatureSpec(key, feature.shape, "float32", semantics="test model input")
         for key, feature in config.input_features.items()
     )
-    runners = [
-        PolicyRunner(
-            policy,
-            *make_identity_processors(),
-            action_interval=1 / 30,
-            features=features,
-            action_feature=FeatureSpec("action", (3,), "float32", semantics="test actions"),
-            modes=(ExecutionMode.CHUNK,),
+    native = PolicyRunner(
+        source,
+        *make_identity_processors(),
+        action_interval=1 / 30,
+        features=features,
+        action_feature=FeatureSpec("action", (3,), "float32", semantics="test actions"),
+        modes=(ExecutionMode.CHUNK,),
+    )
+    samples = [
+        ObservationSnapshot(
+            {
+                "observation.state": np.full(3, value, dtype=np.float32),
+                "observation.environment_state": np.zeros(3, dtype=np.float32),
+                "noise": np.arange(24, dtype=np.float32).reshape(8, 3) * value,
+            },
+            capture_time=0.0,
+            task="same host task",
         )
-        for policy in (source, artifact.as_policy(config))
+        for value in (1, 2, 3)
+    ]
+    artifact = LeappRunner(export_pipeline(native.predict, samples, tmp_path))
+    runners = [
+        native,
+        *[
+            PolicyRunner(
+                policy,
+                *make_identity_processors(),
+                action_interval=1 / 30,
+                features=features,
+                action_feature=FeatureSpec("action", (3,), "float32", semantics="test actions"),
+                modes=(ExecutionMode.CHUNK,),
+            )
+            for policy in (artifact.as_policy(config),)
+        ],
     ]
     for value in (1, 5, -2):
         noise = np.arange(24, dtype=np.float32).reshape(8, 3) * value
