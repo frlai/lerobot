@@ -40,6 +40,7 @@ jobs:
     permissions:
       contents: read
     env:
+      GIT_LFS_SKIP_SMUDGE: "1"
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
