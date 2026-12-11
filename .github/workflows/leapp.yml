@@ -23,7 +23,6 @@ on:
       - "src/lerobot/scripts/lerobot_*_leapp.py"
       - "src/lerobot/utils/import_utils.py"
       - "tests/export/**"
-      - "examples/leapp/**"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/leapp.yml"
@@ -59,6 +58,3 @@ jobs:
         run: uv run --no-sync leapp-build-operators tokenizer
       - name: Run export integration tests
         run: uv run --no-sync pytest tests/export -v
-      - name: Qualify the pinned public checkpoint
-        if: github.event_name == 'workflow_dispatch'
-        run: uv run --no-sync python examples/leapp/qualify_act.py --output-dir outputs/leapp-qualification
