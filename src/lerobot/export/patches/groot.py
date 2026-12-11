@@ -169,16 +169,10 @@ def _area_resize(src: np.ndarray, dsize: tuple[int, int], interpolation: int = 1
     return value.to(torch.uint8).numpy()
 
 
-def _stack(arrays: Any, axis: int = 0, out: Any = None, **kwargs: Any) -> np.ndarray:
-    if out is not None or kwargs:
-        raise ValueError("GR00T export supports standard NumPy stacking without output buffers")
-    return torch.stack([torch.from_numpy(value) for value in arrays], dim=axis).numpy()
-
-
-def _concatenate(arrays: Any, axis: int = 0, out: Any = None, **kwargs: Any) -> np.ndarray:
-    if out is not None or kwargs:
-        raise ValueError("GR00T export supports standard NumPy concatenation without output buffers")
-    return torch.cat([torch.from_numpy(value) for value in arrays], dim=axis).numpy()
+def _ascontiguousarray(array: Any, dtype: Any = None) -> np.ndarray:
+    """Preserve tracing through NumPy's C-level, subclass-stripping layout conversion."""
+    value = torch.from_numpy(np.asarray(array, dtype=dtype))
+    return torch.atleast_1d(value).contiguous().numpy()
 
 
 def _chat_renderer(original: Any) -> Any:
@@ -286,8 +280,7 @@ def make_function_patches(component: Any) -> tuple[FunctionPatch, ...]:
         FunctionPatch(groot_n1_7, "_compute_n1_7_position_ids", _position_ids),
         FunctionPatch(processor_groot, "_encode_n1_7_vlm", _encode_vlm),
         FunctionPatch(cv2, "resize", _area_resize),
-        FunctionPatch(np, "stack", _stack),
-        FunctionPatch(np, "concatenate", _concatenate),
+        FunctionPatch(np, "ascontiguousarray", _ascontiguousarray),
         FunctionPatch(
             processing_utils, "render_jinja_template", _chat_renderer(processing_utils.render_jinja_template)
         ),

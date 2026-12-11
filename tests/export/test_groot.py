@@ -131,6 +131,63 @@ def test_image_capture_keeps_fresh_camera_pixels_live(tmp_path):
         np.testing.assert_array_equal(runner.run(sample)["pixels"].numpy(), pixels(sample)["pixels"])
 
 
+def test_native_camera_packing_and_action_concatenation_replay_fresh_inputs(tmp_path):
+    pytest.importorskip("leapp")
+    pytest.importorskip("transformers")
+    pytest.importorskip("cv2")
+    from lerobot.export import export_pipeline
+    from lerobot.export.patches import ModelPatches
+    from lerobot.export.patches.groot import make_function_patches
+    from lerobot.export.runtime import LeappRunner
+    from lerobot.policies.groot.processor_groot import GrootN17PackInputsStep, GrootN17VLMEncodeStep
+    from lerobot.processor.converters import create_transition
+
+    pack = GrootN17PackInputsStep(video_horizon=1)
+    encoder = GrootN17VLMEncodeStep(
+        use_albumentations=True,
+        image_target_size=[16, 16],
+        shortest_image_edge=16,
+        crop_fraction=0.95,
+    )
+
+    def pipeline(inputs):
+        transition = pack(
+            create_transition(
+                observation={
+                    "observation.images.image": inputs["front"],
+                    "observation.images.wrist_image": inputs["wrist"],
+                },
+                complementary_data={"task": ["take cup"]},
+            )
+        )
+        frames = encoder._build_sample_images(transition["observation"]["video"], 1, None)[0]
+        return {
+            "front_pixels": frames[0],
+            "wrist_pixels": frames[1],
+            "action": np.concatenate([inputs["arm"].numpy(), inputs["gripper"].numpy()], axis=-1),
+        }
+
+    pipeline.patches = ModelPatches(functions=make_function_patches)
+    rng = np.random.default_rng(19)
+
+    def sample():
+        return {
+            **{
+                name: torch.from_numpy(rng.integers(0, 256, (1, 3, 16, 16), dtype=np.uint8))
+                for name in ("front", "wrist")
+            },
+            "arm": torch.from_numpy(rng.normal(size=(1, 16, 6)).astype(np.float32)),
+            "gripper": torch.from_numpy(rng.normal(size=(1, 16, 1)).astype(np.float32)),
+        }
+
+    runner = LeappRunner(export_pipeline(pipeline, [sample(), sample()], tmp_path, rtol=0, atol=0))
+    for _ in range(5):
+        inputs = sample()
+        actual = runner.run(inputs)
+        for name, expected in pipeline(inputs).items():
+            np.testing.assert_array_equal(actual[name].numpy(), expected)
+
+
 def test_live_language_cleanup_replays_through_native_tokenizer(tmp_path):
     pytest.importorskip("leapp")
     tokenizers = pytest.importorskip("tokenizers")

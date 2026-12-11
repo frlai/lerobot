@@ -146,7 +146,7 @@ Bindings support custom getters/setters, native feedback, and in-place tensor up
 
 ## Supported capture boundaries
 
-ACT, π0.5, SmolVLA, and GR00T capture model preprocessing, native inference, and full action decoding. GR00T adaptations cover language cleanup, chat formatting, image-token expansion, image M-RoPE positions, NumPy stacking, and uint8 OpenCV INTER_AREA upscaling; they do not replace the backbone or action head. Its qualified N1.7 path uses batch size one, image observations, native language formalization, and no letterboxing. Other variants require separate validation.
+ACT, π0.5, SmolVLA, and GR00T capture model preprocessing, native inference, and full action decoding. GR00T adaptations cover language cleanup, chat formatting, image-token expansion, image M-RoPE positions, NumPy contiguity conversion, and uint8 OpenCV INTER_AREA upscaling; they do not replace the backbone or action head. NumPy stacking and concatenation use LEAPP’s native capture support. Its qualified N1.7 path uses batch size one, image observations, native language formalization, and no letterboxing. Other variants require separate validation.
 
 The full BF16 VLA paths use CUDA and PT2. ONNX requires separate numerical validation; CPU ONNX Runtime does not implement all required BF16 kernels. π0.5's ONNX configuration selects opset 22 for BF16 convolution.
 
