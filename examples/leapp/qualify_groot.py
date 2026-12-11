@@ -153,7 +153,7 @@ def qualify(args):
         )
         report["bundle"] = str(bundle)
         save("fresh_replay")
-        artifact = LeappRunner(bundle)
+        artifact = LeappRunner(bundle, device="cuda")
         errors = {}
         for name, (sample, seed) in fresh_cases(samples[0]).items():
             record, _ = native_record(host, sample, seed)

@@ -3091,7 +3091,7 @@ wheels = [
 [[package]]
 name = "leapp"
 version = "0.9.0"
-source = { git = "https://github.com/frlai/leapp.git?rev=f8c8edf461033b116b86bf39ebd6fc595ba4fbfe#f8c8edf461033b116b86bf39ebd6fc595ba4fbfe" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fast-sugiyama" },
     { name = "onnx" },
@@ -3101,6 +3101,26 @@ dependencies = [
     { name = "pyyaml" },
     { name = "safetensors" },
     { name = "torch" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c3/b0/9e2c6c5063497a5f9fa0c3bfce280a115066657da8f18f614fc631a35263/leapp-0.9.0-py3-none-any.whl", hash = "sha256:d2dfbbd80eb9e10d395d847a8e1003b12180f7150ce220309950c29036b0dac3", size = 312160, upload-time = "2026-12-10T23:05:08.431Z" },
+]
+
+[[package]]
+name = "leapp-rt"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/94/ef/8c68f9edfc3daea77977ddf5d95d2283616f0a006e5cc4d808741688f41b/leapp_rt-0.1.0-cp311-abi3-manylinux_2_39_aarch64.whl", hash = "sha256:9d8b82eacb10ade35549034e79b112052cf86df18ccbfc564f07434d37dc1de3", size = 9719067, upload-time = "2026-12-11T07:22:50.206Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/af/2fbd52e1c05298840d5b7a4a65ff2e4a46efa0e3d6814e5fdaaaab95a1bd/leapp_rt-0.1.0-cp311-abi3-manylinux_2_39_x86_64.whl", hash = "sha256:f90a6b08037ba04e9cf65163c8596d5817ad3809df8c1bec91e548313c813983", size = 9801822, upload-time = "2026-12-11T07:22:25.634Z" },
+]
+
+[package.optional-dependencies]
+onnx = [
+    { name = "onnxruntime" },
 ]
 
 [[package]]
@@ -3421,7 +3441,10 @@ lawam = [
 ]
 leapp = [
     { name = "leapp" },
-    { name = "onnxruntime" },
+    { name = "leapp-rt", extra = ["onnx"], marker = "sys_platform == 'linux'" },
+]
+leapp-runtime = [
+    { name = "leapp-rt", extra = ["onnx"], marker = "sys_platform == 'linux'" },
 ]
 lekiwi = [
     { name = "pyserial" },
@@ -3697,7 +3720,8 @@ requires-dist = [
     { name = "jupyter", marker = "extra == 'notebook'", specifier = ">=1.0.0,<2.0.0" },
     { name = "kernels", marker = "extra == 'fineart-vla-kernels'", specifier = ">=0.14.1,<0.15.0" },
     { name = "lancedb", marker = "extra == 'lancedb'", specifier = ">=0.37.1,<1.0.0" },
-    { name = "leapp", marker = "extra == 'leapp'", git = "https://github.com/frlai/leapp.git?rev=f8c8edf461033b116b86bf39ebd6fc595ba4fbfe" },
+    { name = "leapp", marker = "extra == 'leapp'", specifier = "==0.9.0" },
+    { name = "leapp-rt", extras = ["onnx"], marker = "sys_platform == 'linux' and extra == 'leapp-runtime'", specifier = "==0.1.0" },
     { name = "lerobot", extras = ["accelerate-dep"], marker = "extra == 'lingbot-va'" },
     { name = "lerobot", extras = ["accelerate-dep"], marker = "extra == 'smolvla'" },
     { name = "lerobot", extras = ["accelerate-dep"], marker = "extra == 'training'" },
@@ -3757,6 +3781,7 @@ requires-dist = [
     { name = "lerobot", extras = ["lancedb"], marker = "extra == 'all'" },
     { name = "lerobot", extras = ["lancedb"], marker = "extra == 'lancedb-convert'" },
     { name = "lerobot", extras = ["lawam"], marker = "extra == 'all'" },
+    { name = "lerobot", extras = ["leapp-runtime"], marker = "extra == 'leapp'" },
     { name = "lerobot", extras = ["lekiwi"], marker = "extra == 'all'" },
     { name = "lerobot", extras = ["libero"], marker = "sys_platform == 'linux' and extra == 'all'" },
     { name = "lerobot", extras = ["lingbot-va"], marker = "extra == 'all'" },
@@ -3874,7 +3899,6 @@ requires-dist = [
     { name = "num2words", marker = "extra == 'smolvla'", specifier = ">=0.5.14,<0.6.0" },
     { name = "numpy", specifier = ">=2.0.0,<2.3.0" },
     { name = "onnx", marker = "extra == 'unitree-g1'", specifier = ">=1.16.0,<2.0.0" },
-    { name = "onnxruntime", marker = "extra == 'leapp'", specifier = ">=1.23" },
     { name = "onnxruntime", marker = "extra == 'unitree-g1'", specifier = ">=1.16.0,<2.0.0" },
     { name = "openai", marker = "extra == 'annotations'", specifier = ">=1.40,<2.0" },
     { name = "opencv-python-headless", specifier = ">=4.9.0,<4.14.0" },
@@ -3925,7 +3949,7 @@ requires-dist = [
     { name = "trackio", extras = ["gpu"], marker = "sys_platform != 'darwin' and extra == 'training'", specifier = ">=0.44.0,<1.0.0" },
     { name = "transformers", marker = "extra == 'transformers-dep'", specifier = ">=5.22.0,<5.23.0" },
 ]
-provides-extras = ["leapp", "lancedb", "lancedb-convert", "dataset", "training", "hardware", "viz", "core-scripts", "evaluation", "dataset-viz", "av-dep", "pygame-dep", "placo-dep", "transformers-dep", "sentencepiece-dep", "grpcio-dep", "accelerate-dep", "can-dep", "peft-dep", "scipy-dep", "diffusers-dep", "qwen-vl-utils-dep", "matplotlib-dep", "pyserial-dep", "rustypot-dep", "deepdiff-dep", "pynput-dep", "pyzmq-dep", "motorbridge-dep", "motorbridge-smart-servo-dep", "timm-dep", "serial-motors", "feetech", "dynamixel", "damiao", "robstride", "openarms", "gamepad", "hopejr", "lekiwi", "unitree-g1", "reachy2", "rebot", "yam", "kinematics", "intelrealsense", "phone", "diffusion", "wallx", "pi", "dm05", "molmoact2", "smolvla", "multi-task-dit", "groot", "sarm", "robometer", "topreward", "xvla", "eo1", "longwam", "fastwam", "flux3", "evo1", "fineart-vla", "fineart-vla-kernels", "hilserl", "vla-jepa", "lingbot-va", "lingbot-vla-v2", "wall-oss-05", "g05", "lawam", "cosmos3", "praxis", "remote", "peft", "annotations", "dev", "notebook", "test", "video-benchmark", "aloha", "pusht", "libero", "metaworld", "all"]
+provides-extras = ["leapp", "leapp-runtime", "lancedb", "lancedb-convert", "dataset", "training", "hardware", "viz", "core-scripts", "evaluation", "dataset-viz", "av-dep", "pygame-dep", "placo-dep", "transformers-dep", "sentencepiece-dep", "grpcio-dep", "accelerate-dep", "can-dep", "peft-dep", "scipy-dep", "diffusers-dep", "qwen-vl-utils-dep", "matplotlib-dep", "pyserial-dep", "rustypot-dep", "deepdiff-dep", "pynput-dep", "pyzmq-dep", "motorbridge-dep", "motorbridge-smart-servo-dep", "timm-dep", "serial-motors", "feetech", "dynamixel", "damiao", "robstride", "openarms", "gamepad", "hopejr", "lekiwi", "unitree-g1", "reachy2", "rebot", "yam", "kinematics", "intelrealsense", "phone", "diffusion", "wallx", "pi", "dm05", "molmoact2", "smolvla", "multi-task-dit", "groot", "sarm", "robometer", "topreward", "xvla", "eo1", "longwam", "fastwam", "flux3", "evo1", "fineart-vla", "fineart-vla-kernels", "hilserl", "vla-jepa", "lingbot-va", "lingbot-vla-v2", "wall-oss-05", "g05", "lawam", "cosmos3", "praxis", "remote", "peft", "annotations", "dev", "notebook", "test", "video-benchmark", "aloha", "pusht", "libero", "metaworld", "all"]
 
 [[package]]
 name = "lerobot-lancedb"

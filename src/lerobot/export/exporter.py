@@ -31,6 +31,7 @@ import yaml
 from lerobot.utils.import_utils import _leapp_available, require_package
 
 from .annotations import semantic_descriptions
+from .patches._leapp090 import compatibility_context
 from .patches._processors import processor_cache_context
 from .state import StateBinding, discover_states
 from .values import clone_values, describe_values, flatten_values, unflatten_values
@@ -150,6 +151,7 @@ class ExportSession:
         if self.bundle_path.parent.exists():
             raise FileExistsError(f"Export directory already exists: {self.bundle_path.parent}")
         try:
+            self._stack.enter_context(compatibility_context())
             self._stack.enter_context(processor_cache_context(self.component))
             configure = getattr(self._patches, "configure", None)
             self._stack.enter_context(configure(self.component) if configure else nullcontext())

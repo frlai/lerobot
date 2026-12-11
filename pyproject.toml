@@ -96,11 +96,12 @@ dependencies = [
 # Optional dependencies
 [project.optional-dependencies]
 
-# Full numerical pipeline export and bundle replay; not needed by normal policies.
+# Export is optional; deployment can install only the native runtime extra.
 leapp = [
-    "leapp @ git+https://github.com/frlai/leapp.git@f8c8edf461033b116b86bf39ebd6fc595ba4fbfe",
-    "onnxruntime>=1.23",  # Native tokenizer runtime API.
+    "leapp==0.9.0",
+    "lerobot[leapp-runtime]",
 ]
+leapp-runtime = ["leapp-rt[onnx]==0.1.0; sys_platform == 'linux'"]
 
 # ── Feature-scoped extras ──────────────────────────────────
 lancedb = [

@@ -156,7 +156,7 @@ def qualify(args) -> dict[str, Any]:
             rtol=args.rtol,
             atol=args.atol,
         )
-        runner = LeappRunner(bundle)
+        runner = LeappRunner(bundle, device=args.device)
         assert {"task[0]", "noise", "observation.state"} <= set(runner.input_ports)
         report["bundle"] = str(bundle)
         save("exported")

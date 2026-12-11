@@ -25,6 +25,7 @@ import torch
 import yaml
 
 pytest.importorskip("leapp")
+pytest.importorskip("lrt")
 
 from lerobot.export.annotations import export_semantics
 from lerobot.export.exporter import export_pipeline
@@ -124,13 +125,14 @@ def test_unsupported_deployment_contracts_fail_clearly(bundle, mutation):
         runner.select_action(observation())
 
 
-def test_relocated_bundle_runs_without_policy_or_processor_imports(bundle, tmp_path):
+def test_relocated_bundle_runs_without_exporter_policy_or_processor_imports(bundle, tmp_path):
     destination = tmp_path / "relocated"
     shutil.copytree(bundle.parent, destination)
     script = textwrap.dedent(
         """
         import importlib.abc
         import sys
+        sys.modules['leapp'] = None
         class BlockPolicySources(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
                 if fullname.startswith(('lerobot.policies', 'lerobot.processor')):
@@ -142,6 +144,7 @@ def test_relocated_bundle_runs_without_policy_or_processor_imports(bundle, tmp_p
         runner = LeappRunner(sys.argv[1])
         action = runner.select_action({'observation.state': torch.full((1, 2), 4.0)})
         torch.testing.assert_close(action, torch.full((1, 2), 5.0))
+        assert sys.modules['leapp'] is None
         """
     )
     subprocess.run([sys.executable, "-c", script, str(destination / bundle.name)], check=True, timeout=60)

@@ -15,6 +15,7 @@
 """Relocate and replay a bundle in a fresh process without source policy/tokenizer imports."""
 
 import argparse
+import importlib.metadata
 import json
 import os
 import shutil
@@ -29,12 +30,13 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--rtol", type=float, default=1e-4)
     parser.add_argument("--atol", type=float, default=1e-4)
+    parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     relocated = args.output_dir.resolve() / "bundle"
     shutil.copytree(args.bundle.resolve().parent, relocated)
     bundle = relocated / args.bundle.name
-    blocked = ("lerobot.policies", "lerobot.processor", "transformers", "tokenizers")
+    blocked = ("leapp", "lerobot.policies", "lerobot.processor", "transformers", "tokenizers")
     for prefix in blocked:
         if any(name == prefix or name.startswith(prefix + ".") for name in sys.modules):
             raise RuntimeError(f"Run this CLI in a fresh process; source package already loaded: {prefix}")
@@ -45,6 +47,7 @@ def main():
         HF_HOME=str(args.output_dir.resolve() / "empty-hf-home"),
         HF_HUB_CACHE=str(args.output_dir.resolve() / "empty-hf-home" / "hub"),
     )
+    os.environ.pop("LEAPP_OPERATOR_BUILD_DIR", None)
     # Import only after blocking original implementations and disabling Hub access.
     import torch
     import yaml
@@ -72,7 +75,7 @@ def main():
     references = torch.load(args.references, map_location="cpu", weights_only=True)
     assert samples and len(samples) == len(references), "Expected equally many nonempty captures/references."
     input_snapshots = clone_values(samples)
-    runner = LeappRunner(bundle)
+    runner = LeappRunner(bundle, device=args.device)
     maximum_error = 0.0
     with torch.inference_mode():
         for index, (sample, reference) in enumerate(zip(samples, references, strict=True)):
@@ -89,6 +92,9 @@ def main():
     assert_unchanged(first_output, output_snapshot)
     assert all(sys.modules[prefix] is None for prefix in blocked)
     result = {
+        "runtime": "leapp-rt",
+        "runtime_version": importlib.metadata.version("leapp-rt"),
+        "device": args.device,
         "relocated_bundle": str(bundle),
         "capture_samples_replayed": len(samples),
         "max_absolute_error": maximum_error,

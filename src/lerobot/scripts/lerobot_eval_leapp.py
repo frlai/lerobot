@@ -47,6 +47,7 @@ class LeappEvalConfig:
     output_dir: Path = Path("outputs/eval/leapp")
     n_episodes: int = 50
     start_seed: int = 0
+    device: str = "cpu"
     env: PushTEvalConfig = field(default_factory=PushTEvalConfig)
 
 
@@ -86,7 +87,7 @@ def evaluate(cfg: LeappEvalConfig) -> dict[str, Any]:
         raise ValueError("lerobot-eval-leapp currently supports gym_pusht/PushT-v0 only.")
     require_package("gym-pusht", extra="pusht", import_name="gym_pusht")
     importlib.import_module("gym_pusht")  # Registers the optional Gymnasium environment.
-    runner = LeappRunner(cfg.bundle_path)
+    runner = LeappRunner(cfg.bundle_path, device=cfg.device)
     if not math.isclose(runner.config.get("control_fps", float("nan")), cfg.env.fps):
         raise ValueError("Environment FPS must match the bundle's control_fps.")
     input_format = runner.config.get("input_format", "raw" if runner.schema_version == 1 else "canonical")

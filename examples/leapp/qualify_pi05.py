@@ -221,6 +221,8 @@ def relocated_replay(bundle, output_dir, rtol, atol, *, source_policy=None):
                 str(rtol),
                 "--atol",
                 str(atol),
+                "--device",
+                str(device),
             ],
             check=True,
         )
@@ -427,7 +429,7 @@ def qualify(args) -> dict[str, Any]:
             rtol=args.rtol,
             atol=args.atol,
         )
-        exported = LeappRunner(bundle)
+        exported = LeappRunner(bundle, device=args.device)
         if not {"task[0]", "noise", "observation.state"} <= set(exported.input_ports):
             raise ValueError("The artifact must expose live raw language, state, and diffusion noise.")
         report["bundle"] = str(bundle)

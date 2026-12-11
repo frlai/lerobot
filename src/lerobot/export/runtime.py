@@ -22,14 +22,14 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+import yaml
 
-from lerobot.utils.import_utils import _leapp_available, require_package
+from lerobot.utils.import_utils import _leapp_rt_available, require_package
 
-from .values import clone_values, flatten_values, unflatten_values
+from .values import flatten_values, unflatten_values
 
-if TYPE_CHECKING or _leapp_available:
-    from leapp import InferenceManager
-    from leapp.utils.shape_contracts import parse_shape_contract, validate_shape_contract
+if TYPE_CHECKING or _leapp_rt_available:
+    import lrt
 
 if TYPE_CHECKING:
     from lerobot.configs.policies import PreTrainedConfig
@@ -69,6 +69,26 @@ def _tree_ports(tree: Mapping[str, Any]) -> set[str]:
     return {port for child in children for port in _tree_ports(child)}
 
 
+def _validate_shape(spec: Mapping[str, Any], shape: tuple[int, ...], name: str) -> None:
+    """Check queued observations too, when no native session invocation occurs."""
+    if len(shape) != len(spec["shape"]):
+        raise ValueError(f"Observation {name!r}: expected rank {len(spec['shape'])}, got {len(shape)}")
+    for index, (expected, actual) in enumerate(zip(spec["shape"], shape, strict=True)):
+        if expected != -1:
+            if actual != expected:
+                raise ValueError(f"Observation {name!r}: expected fixed dimension {expected}, got {actual}")
+            continue
+        bounds = spec["axes"][index]["size"]
+        minimum, maximum = (1, bounds[0]) if len(bounds) == 1 else bounds[:2]
+        step = bounds[2] if len(bounds) == 3 else 1
+        if not minimum <= actual <= maximum:
+            raise ValueError(f"Observation {name!r}: dimension {index} must be in [{minimum}, {maximum}]")
+        if (actual - minimum) % step:
+            raise ValueError(
+                f"Observation {name!r}: dimension {index} must follow step {step} from {minimum}"
+            )
+
+
 class LeappRunner:
     """Run a model-owned preprocessor, inference, and action decoder from a bundle.
 
@@ -78,14 +98,24 @@ class LeappRunner:
 
     Args:
         bundle_path: Path to the exported LEAPP YAML description.
+        device: Native session device. Defaults to CPU; use ``cuda:0`` for GPU bundles.
     """
 
-    def __init__(self, bundle_path: str | Path):
+    def __init__(self, bundle_path: str | Path, *, device: str | torch.device = "cpu"):
         """Load the models and validate the deployment's named port contract."""
-        require_package("leapp", extra="leapp")
+        require_package("leapp-rt", extra="leapp-runtime", import_name="lrt")
         self.bundle_path = Path(bundle_path)
-        self.manager = InferenceManager(str(self.bundle_path))
-        self.config: dict[str, Any] = self.manager.pipeline.get("configs", {}).get("lerobot", {})
+        self.bundle = lrt.Bundle.open(self.bundle_path)
+        self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        elif self.device.type == "cpu":
+            self.device = torch.device("cpu")
+        self.config: dict[str, Any] = self.bundle.pipeline_configs().get("lerobot", {})
+        # The SDK does not currently expose feedback edges through Bundle's public API.
+        self._has_feedback = bool(
+            yaml.safe_load(self.bundle_path.read_text())["pipeline"].get("feedback_flow")
+        )
         self.schema_version = self.config.get("schema_version")
         if self.schema_version not in (1, 2):
             raise ValueError("The bundle requires LeRobot deployment schema_version 1 or 2.")
@@ -96,8 +126,8 @@ class LeappRunner:
         # Existing clients may inspect the schema-1 names; values remain fully qualified ports.
         self.input_aliases, self.output_aliases = self.input_ports, self.output_ports
         for direction, ports, expected in (
-            ("input", self.input_ports, self.manager.inputs),
-            ("output", self.output_ports, self.manager.outputs),
+            ("input", self.input_ports, self.bundle.pipeline_inputs()),
+            ("output", self.output_ports, self.bundle.pipeline_outputs()),
         ):
             if (
                 not isinstance(ports, dict)
@@ -120,19 +150,18 @@ class LeappRunner:
         self._input_specs = {
             name: self._port_description(port, "inputs") for name, port in self.input_ports.items()
         }
-        self._input_devices = {
-            name: self.manager.nodes[port.split("/", 1)[0]].device for name, port in self.input_ports.items()
-        }
+        self._input_devices = dict.fromkeys(self.input_ports, self.device)
         self._actions: deque[torch.Tensor] = deque()
         self._queued_shapes: dict[str, tuple[int, ...]] = {}
+        self.session = lrt.Session.open(self.bundle, lrt.SessionOptions(device=str(self.device)))
 
     def _port_description(self, port: str, direction: str) -> dict[str, Any]:
         node_name, port_name = port.split("/", 1)
-        return next(
-            description
-            for description in self.manager.models[node_name][direction]
-            if description["name"] == port_name
-        )
+        info = self.bundle.input_info if direction == "inputs" else self.bundle.output_info
+        spec = info(node_name, port_name)
+        if spec is None:
+            raise ValueError(f"Bundle port {port!r} requires a tensor contract")
+        return {**spec.metadata, "name": spec.name, "dtype": spec.dtype, "shape": spec.shape}
 
     def _prepare_inputs(self, observation: Any) -> dict[str, Any]:
         values, _ = flatten_values(observation)
@@ -147,29 +176,30 @@ class LeappRunner:
             if spec.get("kind") == "string":
                 if not isinstance(value, str):
                     raise TypeError(f"Observation {name!r} requires a Python string.")
-                capacity = parse_shape_contract(spec)["shape"][1] - 8
+                capacity = spec["shape"][1] - 8
                 if len(value.encode("utf-8")) > capacity:
                     raise ValueError(f"Observation {name!r} exceeds its {capacity}-byte capacity.")
-                inputs[self.input_ports[name]] = value
+                packed = lrt.pack_string(self.bundle, self.input_ports[name], value)
+                inputs[self.input_ports[name]] = torch.from_numpy(packed).to(self.device)
                 continue
             if not isinstance(value, (np.ndarray, torch.Tensor)):
                 raise TypeError(f"Observation {name!r} must be a NumPy array or Torch tensor.")
             dtype = str(value.dtype).removeprefix("torch.")
             if dtype != spec["dtype"]:
                 raise ValueError(f"Observation {name!r} requires dtype={spec['dtype']}; got dtype={dtype}.")
-            validate_shape_contract(parse_shape_contract(spec), value.shape, name=f"Observation {name!r}")
-            # The runtime retains and resets its inputs, so it must never own caller storage.
+            _validate_shape(spec, tuple(value.shape), name)
+            # Own storage across device conversion and native execution.
             tensor = (
                 torch.from_numpy(value.copy()) if isinstance(value, np.ndarray) else value.detach().clone()
             )
             if tensor.is_floating_point() and not torch.isfinite(tensor).all():
                 raise ValueError(f"Observation {name!r} contains non-finite values.")
-            inputs[self.input_ports[name]] = tensor.to(self._input_devices[name])
+            inputs[self.input_ports[name]] = tensor.to(self.device).contiguous()
         return inputs
 
     def _run_flat(self, inputs: Any) -> dict[str, Any]:
-        outputs = self.manager.run_policy(self._prepare_inputs(inputs))
-        return {name: clone_values(outputs[port]) for name, port in self.output_ports.items()}
+        outputs = self.session.run(self._prepare_inputs(inputs))
+        return {name: torch.from_dlpack(outputs[port]).clone() for name, port in self.output_ports.items()}
 
     def run(self, inputs: Any) -> Any:
         """Run live tensor/string inputs and restore the model's original output tree.
@@ -246,9 +276,7 @@ class LeappRunner:
     def reset(self) -> None:
         """Discard playback actions and restore fixed feedback state from the bundle."""
         self.invalidate_actions()
-        # PolicyRunner inference can leave inference tensors in LEAPP's retained buffers.
-        with torch.inference_mode():
-            self.manager.reset()
+        self.session.reset()
 
     def _policy_inputs(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         # Processor converters may add scalar transition bookkeeping. Select model
@@ -289,7 +317,7 @@ class LeappRunner:
                 "PolicyRunner adaptation requires a model_only bundle with prepared observations."
             )
         action = self._port_description(self.output_ports[self._action_output()], "outputs")
-        shape = parse_shape_contract(action)["shape"]
+        shape = action["shape"]
         execution_steps = self.config.get("n_action_steps")
         if (
             len(shape) != 3
@@ -303,7 +331,7 @@ class LeappRunner:
         chunk_spec = ChunkPolicySpec(
             prediction_steps=shape[1],
             execution_steps=execution_steps,
-            retains_session_state=bool(self.manager.pipeline.get("feedback_flow")),
+            retains_session_state=self._has_feedback,
         )
         runner = self
 

@@ -137,6 +137,7 @@ def test_grouped_interpreter_restores_scopes_after_operation_failure():
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("attention", ["eager", "sdpa"])
+@pytest.mark.usefixtures("leapp_compatibility")
 def test_siglip_autocast_matches_native_before_and_after_functionalization(tmp_path, attention):
     """String-padding convolution must keep its native BF16 casts after decomposition."""
     if not torch.cuda.is_available():

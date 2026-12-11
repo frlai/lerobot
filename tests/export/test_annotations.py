@@ -218,6 +218,7 @@ def test_native_descriptions_defer_values_and_preserve_names():
     assert [item.name for item in semantic_descriptions(pipeline, "inputs")] == ["observation.state"]
 
 
+@pytest.mark.usefixtures("leapp_compatibility")
 def test_native_semantic_lifecycle_reentry_and_export(tmp_path):
     """Verify adapter declarations and native user edits survive capture, export, and replay."""
     leapp = pytest.importorskip("leapp")
@@ -274,6 +275,7 @@ def test_native_semantic_lifecycle_reentry_and_export(tmp_path):
             leapp.stop()
 
 
+@pytest.mark.usefixtures("leapp_compatibility")
 def test_native_axis_bounds_validate_when_port_is_registered(tmp_path):
     leapp = pytest.importorskip("leapp")
 

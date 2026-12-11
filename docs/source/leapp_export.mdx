@@ -2,7 +2,17 @@
 
 The optional integration records an existing LeRobot inference path: saved preprocessing, native policy prediction, final action decoding, and numerical auxiliary predictions. LeRobot keeps observation acquisition and preparation, playback queues, controllers, and simulator or robot stepping.
 
-There is one public export entry point. It executes the application's original inference calls while an export adapter activates passive boundary metadata. Ordinary inference requires no LEAPP installation and performs no export work. The integration pins [LEAPP commit `f8c8edf461033b116b86bf39ebd6fc595ba4fbfe`](https://github.com/frlai/leapp/commit/f8c8edf461033b116b86bf39ebd6fc595ba4fbfe) (package version 0.9.0) on the integration fork. This adds three tracing fixes to upstream `develop` commit `7f613bd6a632133a6b431a193e16aa5a5eed5223`: preserving native Tensor sequence behavior, retaining data-dependent shape metadata through copies, and keeping indexed-assignment sizes live. These fixes are needed for GR00T's native Qwen processing and changing instruction lengths.
+There is one public export entry point. It executes the application's original inference calls while an export adapter activates passive boundary metadata. Ordinary inference requires no LEAPP installation and performs no export work. Export uses the released PyPI package `leapp==0.9.0`; deployment uses `leapp-rt==0.1.0` through its `lrt` Python API. No Git dependency is required.
+
+```bash
+pip install leapp==0.9.0 'leapp-rt[onnx]==0.1.0'
+# For PT2 bundles, install the matching NativeRT/LibTorch dependencies too:
+pip install 'leapp-rt[nativert]==0.1.0'
+```
+
+`lerobot[leapp]` installs the exporter and CPU ONNX runtime dependencies. Deployment can install only `lerobot[leapp-runtime]`, without the exporter. Released runtime wheels support Linux x86-64/aarch64 with glibc 2.39 or newer. NativeRT requires Torch 2.15.0 and CUDA 13 libraries; use the runtime's backend extras above.
+
+The released exporter lacks three fixes required for GR00T capture: preserving native Tensor sequence behavior, retaining data-dependent shape metadata through copies, and keeping indexed-assignment sizes live. `lerobot/export/patches/_leapp090.py` activates these only during export and restores every hook afterward. It also suspends its indexing observer during the unchanged stock-tokenizer validation. Model-specific workarounds remain scoped public `FunctionPatch` bindings. These compatibility hooks never run during ordinary inference or native artifact replay.
 
 ## Export an existing runner
 
@@ -55,7 +65,7 @@ It strictly loads the native policy and saved processors from the same checkpoin
 ## Command-line export
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 uv sync --locked --extra leapp --extra pusht --extra evaluation
+uv sync --locked --extra leapp --extra pusht --extra evaluation
 
 uv run --no-sync lerobot-export-leapp \
   --checkpoint_path=aadarshram/act_pusht \
@@ -66,7 +76,7 @@ uv run --no-sync lerobot-export-leapp \
   --backend=onnx
 ```
 
-`GIT_LFS_SKIP_SMUDGE=1` skips LEAPP's documentation media during source installation; those files are not runtime dependencies. The CLI constructs a normal runner and samples native PushT observations. Add `--discover_only=true` to write `template.json` instead of compiling. Discovery executes native inference and reports named input/output leaves, shapes, dtypes, container structure, and candidate changing tensor state. It resets the owner around discovery; a faithful reset and representative samples remain necessary to identify model memory.
+The CLI constructs a normal runner and samples native PushT observations. Add `--discover_only=true` to write `template.json` instead of compiling. Discovery executes native inference and reports named input/output leaves, shapes, dtypes, container structure, and candidate changing tensor state. It resets the owner around discovery; a faithful reset and representative samples remain necessary to identify model memory.
 
 For another model, use `--samples_path=observations.npz --fps=20`. Each named array has one leading sample dimension. The remaining dimensions describe a single native observation: HWC uint8 for RGB, and the declared unbatched shape for numerical features. Include Unicode task strings if needed. Arrays must have the same nonzero sample count; pickled object arrays are rejected. Nondefault representations require explicit native runner feature metadata.
 
@@ -96,14 +106,14 @@ Standalone dataset wrapping is separate work. This integration does not introduc
 
 Raw task strings remain live through supported cleanup, prompt construction, Hugging Face fast tokenization, and numerical inference. Lists become individual ports such as `task[0]`. The YAML describes bounded packed UTF-8 storage with `kind: string`; deployment accepts ordinary Python strings and validates their byte capacity. String-valued outputs are not supported.
 
-Install the policy's optional dependencies and build native tokenizer operators before exporting or replaying language pipelines:
+Install the policy's optional dependencies and build native tokenizer operators before exporting language pipelines:
 
 ```bash
 uv run --no-sync leapp-build-operators tokenizer
 uv run --no-sync leapp-build-operators tokenizer --status
 ```
 
-The build requires Linux, Rust 1.88 or newer, Cargo, and a C++20 compiler. Set `LEAPP_OPERATOR_BUILD_DIR` to select its location. Supply compatible native libraries on the deployment machine too. ONNX tokenizer replay requires ONNX Runtime 1.23 or newer. Runtime tokenization uses these native operators and the packaged tokenizer description; it does not import Python Transformers or tokenizer implementations.
+The exporter build requires Linux, Rust 1.88 or newer, Cargo, and a C++20 compiler. Set `LEAPP_OPERATOR_BUILD_DIR` to select its location. Deployment uses the native plugins already shipped in the `leapp-rt` wheel, with no operator build or Python Transformers/tokenizer implementation required there.
 
 Diffusion policies continue to draw noise through their original native factory. During export, the factory's return is registered as a late `noise` input; the native denoising call and its distribution are unchanged. The exported artifact therefore requires the corresponding noise tensor at replay. A deployment host can sample it explicitly and use identical noise for native/artifact comparisons. Noise is not replaced with a constant capture-time draw.
 
@@ -151,7 +161,7 @@ It compares saved-processor/native inference with exported chunks, fresh observa
 For π0.5 on LIBERO:
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 uv sync --locked --extra leapp --extra pi --extra libero --extra evaluation --extra test
+uv sync --locked --extra leapp --extra pi --extra libero --extra evaluation --extra test
 uv run --no-sync leapp-build-operators tokenizer
 MUJOCO_GL=egl NVIDIA_TF32_OVERRIDE=0 uv run --no-sync \
   python examples/leapp/qualify_pi05.py \
@@ -205,13 +215,13 @@ The TD-MPC example pins `alexandersoare/tdmpc_pusht_keypoints` at `9c64ed53dd933
 ```python
 from lerobot.export.runtime import LeappRunner
 
-artifact = LeappRunner(bundle)
+artifact = LeappRunner(bundle, device="cpu")  # Use device="cuda:0" for qualified GPU bundles.
 outputs = artifact.run(canonical_inputs)
 chunk = artifact.predict_action_chunk(canonical_inputs)
 artifact.reset()
 ```
 
-`run()` reconstructs all structured outputs; `predict_action_chunk()` selects the decoded action chunk. Both use LEAPP's `InferenceManager` and return owned storage. Standalone replay needs no original policy or processor implementation. Inputs match the recorded canonical boundary, including live task strings and late noise where present.
+`run()` reconstructs all structured outputs; `predict_action_chunk()` selects the decoded action chunk. Both execute through `lrt.Bundle` and `lrt.Session`, convert DLPack outputs to owned Torch storage, and require no exporter or original policy/processor implementation. String inputs use `lrt.pack_string`; feedback and resets belong to the native session. Inputs match the recorded canonical boundary, including live task strings and late noise where present. Sessions default to CPU; GPU deployment selects `device="cuda:0"` explicitly.
 
 `artifact.as_policy(original_config)` adapts a chunk artifact to the normal LeRobot rollout stack. Use `make_identity_processors()` from `lerobot.export.runtime` around that policy because processing is already in the artifact. Existing host queues and downstream controllers remain responsible for playback. TD-MPC deployment additionally keeps its original host planner and substitutes only exported numerical components.
 
