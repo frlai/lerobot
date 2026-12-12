@@ -176,6 +176,3 @@ outputs/
 *.urdf
 *.xml
 *.part
-
-# Temporary local export qualification tools
-/reproduction/
