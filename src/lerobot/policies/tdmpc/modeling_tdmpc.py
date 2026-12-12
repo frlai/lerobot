@@ -35,6 +35,7 @@ import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 
+from lerobot.export.annotations import export_boundary
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGE, OBS_PREFIX, OBS_STATE, OBS_STR, REWARD
 
 from ..pretrained import PreTrainedPolicy
@@ -609,10 +610,12 @@ class TDMPCTOLD(nn.Module):
             nn.init.zeros_(m[-1].weight)
             nn.init.zeros_(m[-1].bias)  # this has already been done, but keep this line here for good measure
 
+    @export_boundary("component", name="encoder")
     def encode(self, obs: dict[str, Tensor]) -> Tensor:
         """Encodes an observation into its latent representation."""
         return self._encoder(obs)
 
+    @export_boundary("component", name="transition")
     def latent_dynamics_and_reward(self, z: Tensor, a: Tensor) -> tuple[Tensor, Tensor]:
         """Predict the next state's latent representation and the reward given a current latent and action.
 
@@ -627,6 +630,7 @@ class TDMPCTOLD(nn.Module):
         x = torch.cat([z, a], dim=-1)
         return self._dynamics(x), self._reward(x).squeeze(-1)
 
+    @export_boundary("component", name="dynamics")
     def latent_dynamics(self, z: Tensor, a: Tensor) -> Tensor:
         """Predict the next state's latent representation given a current latent and action.
 
@@ -638,6 +642,11 @@ class TDMPCTOLD(nn.Module):
         """
         x = torch.cat([z, a], dim=-1)
         return self._dynamics(x)
+
+    @export_boundary("component", name="actor")
+    def action_mean(self, z: Tensor) -> Tensor:
+        """Compute the deterministic actor output before native exploration sampling."""
+        return torch.tanh(self._pi(z))
 
     def pi(self, z: Tensor, std: float = 0.0) -> Tensor:
         """Samples an action from the learned policy.
@@ -651,7 +660,7 @@ class TDMPCTOLD(nn.Module):
         Returns:
             (*, action_dim) tensor for the sampled action.
         """
-        action = torch.tanh(self._pi(z))
+        action = self.action_mean(z)
         if std > 0:
             std = torch.ones_like(action) * std
             action += torch.randn_like(action) * std
@@ -667,6 +676,7 @@ class TDMPCTOLD(nn.Module):
         """
         return self._V(z).squeeze(-1)
 
+    @export_boundary("component", name="critics")
     def Qs(self, z: Tensor, a: Tensor, return_min: bool = False) -> Tensor:  # noqa: N802
         """Predict state-action value for all of the learned Q functions.
 

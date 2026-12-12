@@ -1,0 +1,181 @@
+# Export native inference with LEAPP
+
+The optional integration records an existing LeRobot inference path: saved preprocessing, native policy prediction, final action decoding, and numerical auxiliary predictions. LeRobot keeps observation acquisition and preparation, playback queues, controllers, and simulator or robot stepping.
+
+There is one public export entry point. It executes the application's original inference calls while an export adapter activates passive boundary metadata. Ordinary inference requires no LEAPP installation and performs no export work. Export uses the released PyPI package `leapp==0.9.0`; deployment uses `leapp-rt==0.1.0` through its `lrt` Python API. No Git dependency is required.
+
+```bash
+pip install leapp==0.9.0 'leapp-rt[onnx]==0.1.0'
+# For PT2 bundles, install the matching NativeRT/LibTorch dependencies too:
+pip install 'leapp-rt[nativert]==0.1.0'
+```
+
+`lerobot[leapp]` installs the exporter and CPU ONNX runtime dependencies. Deployment can install only `lerobot[leapp-runtime]`, without the exporter. Released runtime wheels support Linux x86-64/aarch64 with glibc 2.39 or newer. NativeRT requires Torch 2.15.0 and CUDA 13 libraries; use the runtime's backend extras above.
+
+The released exporter lacks three fixes required for GR00T capture: preserving native Tensor sequence behavior, retaining data-dependent shape metadata through copies, and keeping indexed-assignment sizes live. `lerobot/export/patches/_leapp090.py` activates these only during export and restores every hook afterward. It also suspends its indexing observer during the unchanged stock-tokenizer validation. Model-specific workarounds remain scoped public `FunctionPatch` bindings. These compatibility hooks never run during ordinary inference or native artifact replay.
+
+## Export an existing runner
+
+```python
+from lerobot.export import export_pipeline
+
+# Use the PolicyRunner and ObservationSnapshots already used by the application.
+bundle = export_pipeline(
+    native_runner.predict,
+    snapshots,
+    "outputs/export/policy",
+    iterations=5,
+    backend="onnx",
+)
+```
+
+Each snapshot is an ordinary `ObservationSnapshot`: unbatched feature arrays, capture provenance, and task text. RGB snapshot features use HWC uint8. The native runner prepares float BCHW images in `[0, 1]` before passing its batch to the preprocessor. That prepared batch is the exported numerical input boundary.
+
+The original preprocessor, `predict_action_chunk()`, and postprocessor execute normally. The adapter records the full postprocessed action chunk before the runner selects its execution slice. For example, a policy predicting 50 actions and executing 10 still exports all 50 decoded actions. Auxiliary predictions are collected from the original policy result and retain their own structure.
+
+An application can instead run its existing step function. Supply the existing inference owner explicitly when it is hidden inside a closure:
+
+```python
+bundle = export_pipeline(
+    normal_step,
+    output_dir="outputs/export/policy",
+    objects=(native_runner,),
+    iterations=5,
+    backend="pt2",
+)
+```
+
+`normal_step()` runs unchanged for each iteration. Its queue and simulation work remain outside the exported numerical graph. Export one inference owner at a time. `iterations` limits the supplied samples or the number of calls to a step function; use representative observations that exercise the intended path.
+
+`load_policy_runner()` is a checkpoint factory, not a second inference implementation:
+
+```python
+from lerobot.export.component import load_policy_runner
+
+native_runner = load_policy_runner(
+    "aadarshram/act_pusht",
+    "864fd80821cccec9c6783e036684c46be52eda2a",
+    device="cpu",
+    fps=10,
+)
+```
+
+It strictly loads the native policy and saved processors from the same checkpoint revision and returns a native `PolicyRunner`. CPU selection overrides saved Torch device settings before processor construction. Pass original environment or deployment `features`, `action_feature`, and `robot_type` when available. The fallback schema uses checkpoint shapes, HWC uint8 for RGB observations, and canonical float32 for numerical features without a declared dtype. Its convention identifier is generic; it does not establish physical units or frames. The control rate must be supplied.
+
+## Command-line export
+
+```bash
+uv sync --locked --extra leapp --extra pusht --extra evaluation
+
+uv run --no-sync lerobot-export-leapp \
+  --checkpoint_path=aadarshram/act_pusht \
+  --revision=864fd80821cccec9c6783e036684c46be52eda2a \
+  --env.type=pusht \
+  --iterations=5 \
+  --output_dir=outputs/export/act_pusht \
+  --backend=onnx
+```
+
+The CLI constructs a normal runner and samples native PushT observations. Add `--discover_only=true` to write `template.json` instead of compiling. Discovery executes native inference and reports named input/output leaves, shapes, dtypes, container structure, and candidate changing tensor state. It resets the owner around discovery; a faithful reset and representative samples remain necessary to identify model memory.
+
+For another model, use `--samples_path=observations.npz --fps=20`. Each named array has one leading sample dimension. The remaining dimensions describe a single native observation: HWC uint8 for RGB, and the declared unbatched shape for numerical features. Include Unicode task strings if needed. Arrays must have the same nonzero sample count; pickled object arrays are rejected. Nondefault representations require explicit native runner feature metadata.
+
+Copy the complete returned bundle directory, such as `outputs/export/act_pusht/policy/`. It includes the LEAPP YAML, model files, external model data, and initial feedback values. Referenced model paths are relative. Existing output bundles are rejected rather than overwritten.
+
+## Passive annotations and semantic metadata
+
+Source functions carry `@export_boundary(...)` metadata. The decorator returns the original callable, attaches a frozen description, and registers no runtime hooks. The native inference entry, processor calls, prediction declaration, and shared noise factory provide the boundaries. Only an activated export adapter resolves context and installs scoped hooks. It selects preprocessing and postprocessing by their actual instance identities and calls the original methods.
+
+Available source semantics travel with the captured boundaries:
+
+- Original port names and ordered `FeatureSpec` component names are preserved.
+- Source convention strings are retained as namespaced metadata. Provided environment context can retain its convention, control mode, robot type, and configuration.
+- The runner's known image conversion establishes RGB channel order, BCHW layout, and float range `[0, 1]` at its preprocessor input.
+- Action timing comes from the actual control interval. The full decoded output has batch, time, and ordered action dimensions; batch is not labeled as a physical system.
+- The native task limit counts Python characters. Its UTF-8 input capacity allows up to four bytes per character, preserving valid multibyte instructions within that limit.
+
+Unknown physical quantities, units, and coordinate frames stay unspecified. A field named `state`, a `position` control mode, or an `eef.x` label does not establish a joint quantity, metres, or a world frame. An environment's physical controller scaling must be supplied by that source before interpreting numerical differences as physical errors.
+
+`@export_semantics(inputs=..., outputs=...)` remains available for explicit declarations using LEAPP's vocabulary, with axis dictionaries and optional deferred value resolvers. It also leaves the callable unchanged and imports no LEAPP. Resolvers inspect metadata such as shape; they must not derive a deployment contract from one sample's numerical contents. Explicit declarations can replace imported defaults.
+
+Original dotted names remain native names: `observation.state` becomes `policy/observation.state` and can coexist with `observation_state`. Ambiguous flattened paths fail. Nested mappings, lists, tuples, tensors, NumPy arrays, and input strings retain reversible templates. The LEAPP YAML is authoritative; `pipeline.configs.lerobot` records the value trees, live port maps, action selection, validation limits, and provenance. Unused inputs can be pruned.
+
+Standalone dataset wrapping is separate work. This integration does not introduce a dataset wrapper or infer frames and units from dataset feature names.
+
+## Strings, noise, and model adaptations
+
+Raw task strings remain live through supported cleanup, prompt construction, Hugging Face fast tokenization, and numerical inference. Lists become individual ports such as `task[0]`. The YAML describes bounded packed UTF-8 storage with `kind: string`; deployment accepts ordinary Python strings and validates their byte capacity. String-valued outputs are not supported.
+
+Install the policy's optional dependencies and build native tokenizer operators before exporting language pipelines:
+
+```bash
+uv run --no-sync leapp-build-operators tokenizer
+uv run --no-sync leapp-build-operators tokenizer --status
+```
+
+The exporter build requires Linux, Rust 1.88 or newer, Cargo, and a C++20 compiler. Set `LEAPP_OPERATOR_BUILD_DIR` to select its location. Deployment uses the native plugins already shipped in the `leapp-rt` wheel, with no operator build or Python Transformers/tokenizer implementation required there.
+
+Diffusion policies continue to draw noise through their original native factory. During export, the factory's return is registered as a late `noise` input; the native denoising call and its distribution are unchanged. The exported artifact therefore requires the corresponding noise tensor at replay. A deployment host can sample it explicitly and use identical noise for native/artifact comparisons. Noise is not replaced with a constant capture-time draw.
+
+Model-specific compatibility belongs under `lerobot/export/patches/` as scoped `ModelPatches`. Prefer LEAPP `FunctionPatch` bindings on small, faithful module helpers. Current cases include π0.5's numeric-state prompt formatting and equivalent zero-padding convolution call, and SmolVLA's trailing-newline helper. These preserve the source algorithms, original processor `__call__` implementations, and π0.5's convolution padding attributes. Source class implementations are not replaced by alternate inference pipelines.
+
+Construction settings can temporarily disable nested `torch.compile`; strict validation can temporarily move a large source policy off the accelerator while loading the independent artifact. Compiler compatibility and processor-cache ownership are scoped and restored after success or failure. Unsupported operations should fail explicitly rather than silently freeze input-dependent values. Dynamic generation loops, unexercised branches, and hidden native state require separate qualification.
+
+## State and lower-level boundaries
+
+Explicit `StateBinding` declarations remain available for model-owned memory:
+
+```python
+from lerobot.export import StateBinding, export_pipeline
+
+memory = StateBinding.attribute("memory", native_runner.policy, "memory")
+bundle = export_pipeline(
+    native_runner.predict,
+    snapshots,
+    "outputs/export/recurrent",
+    iterations=5,
+    states=(memory,),
+)
+```
+
+Bindings support custom getters/setters, native feedback, and in-place tensor updates on traced clones. Source attributes are restored when export ends. Bind only model memory: playback queues, controller state, and simulator state stay in LeRobot. Fixed-shape feedback is supported; variable feedback shapes need further LEAPP support.
+
+`ExportSession` remains the lower-level API for deterministic numerical callables or distributed input/output sites. Register inputs at their actual boundary and use the returned traced values. Each `sample()` encloses one complete invocation; outputs finalize at its end. Variable tensor dimensions require explicit LEAPP shape bounds and qualification with representative sizes.
+
+`record_inference(native_runner)` observes the same boundaries without activating LEAPP capture. Qualification tools use it while calling the original `native_runner.predict(snapshot)` to obtain full decoded chunks, auxiliary outputs, canonical inputs, and sampled noise for comparison.
+
+## Supported capture boundaries
+
+ACT, π0.5, SmolVLA, and GR00T capture model preprocessing, native inference, and full action decoding. GR00T adaptations cover language cleanup, chat formatting, image-token expansion, image M-RoPE positions, NumPy contiguity conversion, and uint8 OpenCV INTER_AREA upscaling; they do not replace the backbone or action head. NumPy stacking and concatenation use LEAPP’s native capture support. Its qualified N1.7 path uses batch size one, image observations, native language formalization, and no letterboxing. Other variants require separate validation.
+
+The full BF16 VLA paths use CUDA and PT2. ONNX requires separate numerical validation; CPU ONNX Runtime does not implement all required BF16 kernels. π0.5's ONNX configuration selects opset 22 for BF16 convolution.
+
+TD-MPC retains its original MPC/CEM planner, warm starts, candidate sampling, queues, and random-number ownership. Passive component boundaries capture the numerical methods inference actually calls; training-only methods are omitted. The application callback runs exactly `iterations` times, then compilation replays recorded numerical calls without advancing the application again. Validate planner actions and full rollouts as well as individual network predictions, since planning can amplify small numerical differences.
+
+## Deploy the bundle
+
+```python
+from lerobot.export.runtime import LeappRunner
+
+artifact = LeappRunner(bundle, device="cpu")  # Use device="cuda:0" for qualified GPU bundles.
+outputs = artifact.run(canonical_inputs)
+chunk = artifact.predict_action_chunk(canonical_inputs)
+artifact.reset()
+```
+
+`run()` reconstructs all structured outputs; `predict_action_chunk()` selects the decoded action chunk. Both execute through `lrt.Bundle` and `lrt.Session`, convert DLPack outputs to owned Torch storage, and require no exporter or original policy/processor implementation. String inputs use `lrt.pack_string`; feedback and resets belong to the native session. Inputs match the recorded canonical boundary, including live task strings and late noise where present. Sessions default to CPU; GPU deployment selects `device="cuda:0"` explicitly.
+
+`artifact.as_policy(original_config)` adapts a chunk artifact to the normal LeRobot rollout stack. Use `make_identity_processors()` from `lerobot.export.runtime` around that policy because processing is already in the artifact. Existing host queues and downstream controllers remain responsible for playback. TD-MPC deployment additionally keeps its original host planner and substitutes only exported numerical components.
+
+For a PushT chunk artifact:
+
+```bash
+uv run --no-sync lerobot-eval-leapp \
+  --bundle_path=outputs/export/act_pusht/policy/policy.yaml \
+  --output_dir=outputs/eval/act_pusht_leapp \
+  --n_episodes=50 --start_seed=0
+```
+
+`LeappRunner.select_action()` offers a Python queue convenience; that queue is not serialized. `invalidate_actions()` discards queued actions when conditioning changes, and `reset()` also resets model feedback. Caller-owned observations and previously returned actions remain independent of later runs and resets.
+
+Exports use strict cached-sample validation with `rtol=1e-4`, `atol=1e-4` by default. The API and CLI expose these limits and record them in the bundle. Choose any deployment-specific limits using the actual output representation and controller scaling, then verify fresh-input and closed-loop behavior. Translation, rotation, and gripper decisions need separate interpretation; an unscaled seven-dimensional maximum is not a position error or an accumulated trajectory bound. CPU ONNX Runtime remains the baseline for the numerical integration; no speedup is implied by successful export.

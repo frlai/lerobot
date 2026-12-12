@@ -66,6 +66,10 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _compute_n1_7_position_ids(model: nn.Module, **kwargs: Any) -> torch.Tensor:
+    return model.compute_3d_position_ids(**kwargs)
+
+
 def _tie_unused_qwen_lm_head(model: nn.Module) -> None:
     """Restore the TF4 weight tie so the unused LM head stays frozen and is omitted on save."""
     lm_head = getattr(model, "lm_head", None)
@@ -404,7 +408,8 @@ class Qwen3Backbone(nn.Module):
         if compute_3d_position_ids is None:
             return
 
-        position_ids = compute_3d_position_ids(
+        position_ids = _compute_n1_7_position_ids(
+            qwen3_model,
             input_ids=model_input.get("input_ids"),
             image_grid_thw=model_input.get("image_grid_thw"),
             video_grid_thw=model_input.get("video_grid_thw"),
