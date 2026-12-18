@@ -39,6 +39,32 @@ from lerobot.utils.constants import OBS_STATE
 from .configuration_pi05 import PI05Config
 
 
+def _format_pi05_prompts(
+    state: torch.Tensor, tasks: list[str], *, include_state_in_prompt: bool
+) -> list[str]:
+    """Format the native task and discretized-state prompts."""
+    # TODO: check if this necessary
+    state = deepcopy(state)
+
+    discretized_states = None
+    if include_state_in_prompt:
+        # State is normalized by the preceding NormalizerProcessorStep.
+        prompt_state = state[:, -1] if state.ndim == 3 else state
+        state_np: np.ndarray = prompt_state.cpu().numpy()
+        discretized_states = np.asarray(np.digitize(state_np, bins=np.linspace(-1, 1, 256 + 1)[:-1])) - 1
+
+    full_prompts = []
+    for i, task in enumerate(tasks):
+        cleaned_text = task.strip().replace("_", " ").replace("\n", " ")
+        if discretized_states is None:
+            full_prompt = f"Task: {cleaned_text};\nAction: "
+        else:
+            state_str = " ".join(map(str, discretized_states[i]))
+            full_prompt = f"Task: {cleaned_text}, State: {state_str};\nAction: "
+        full_prompts.append(full_prompt)
+    return full_prompts
+
+
 @ProcessorStepRegistry.register(name="pi05_prepare_state_tokenizer_processor_step")
 @dataclass
 class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
@@ -67,28 +93,9 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
         if tasks is None:
             raise ValueError("No task found in complementary data")
 
-        # TODO: check if this necessary
-        state = deepcopy(state)
-
-        discretized_states = None
-        if self.include_state_in_prompt:
-            # State should already be normalized to [-1, 1] by the NormalizerProcessorStep that runs before this step
-            # Discretize into 256 bins (see openpi `PaligemmaTokenizer.tokenize()`)
-            prompt_state = state[:, -1] if state.ndim == 3 else state
-            state_np: np.ndarray = prompt_state.cpu().numpy()
-            discretized_states = np.asarray(np.digitize(state_np, bins=np.linspace(-1, 1, 256 + 1)[:-1])) - 1
-
-        full_prompts = []
-        for i, task in enumerate(tasks):
-            cleaned_text = task.strip().replace("_", " ").replace("\n", " ")
-            if discretized_states is None:
-                full_prompt = f"Task: {cleaned_text};\nAction: "
-            else:
-                state_str = " ".join(map(str, discretized_states[i]))
-                full_prompt = f"Task: {cleaned_text}, State: {state_str};\nAction: "
-            full_prompts.append(full_prompt)
-
-        complementary_data[self.task_key] = full_prompts
+        complementary_data[self.task_key] = _format_pi05_prompts(
+            state, tasks, include_state_in_prompt=self.include_state_in_prompt
+        )
         # Normalize state to [-1, 1] range if needed (assuming it's already normalized by normalizer processor step!!)
         # Discretize into 256 bins (see openpi `PaligemmaTokenizer.tokenize()`)
         return transition

@@ -20,9 +20,11 @@ import logging
 import time
 from contextlib import nullcontext
 from copy import copy
+from types import SimpleNamespace
 
 import torch
 
+from lerobot.export.annotations import export_boundary
 from lerobot.lerobot_types import EnvTransition
 from lerobot.policies import PreTrainedPolicy, prepare_observation_for_inference
 from lerobot.processor import (
@@ -38,6 +40,43 @@ from lerobot.utils.feature_utils import build_dataset_frame
 from .base import InferenceEngine, PolicyQuery
 
 logger = logging.getLogger(__name__)
+
+
+def _export_context(engine: SyncInferenceEngine) -> dict:
+    """Resolve existing source metadata only when native inference is exported."""
+
+    def describe(name, metadata):
+        shape = tuple(metadata.get("shape", ()))
+        labels = metadata.get("names", ())
+        names = tuple(labels) if len(shape) == 1 and isinstance(labels, (tuple, list)) else ()
+        return SimpleNamespace(
+            name=name,
+            shape=shape,
+            names=names,
+            dtype=metadata.get("dtype"),
+            kind="rgb" if metadata.get("dtype") in ("image", "video") else "tensor",
+            semantics=metadata.get("semantics", ""),
+        )
+
+    return {
+        "policy": engine._policy,
+        "preprocessor": engine._preprocessor,
+        "postprocessor": engine._postprocessor,
+        "features": tuple(
+            describe(name, metadata)
+            for name, metadata in engine._dataset_features.items()
+            if name.startswith("observation.")
+        ),
+        "action_feature": describe("action", engine._dataset_features["action"])
+        if "action" in engine._dataset_features
+        else None,
+        "control_fps": getattr(engine, "export_control_fps", None),
+        "input_format": "canonical_bchw",
+        "full_chunk": False,
+        "robot_type": engine._robot_type,
+        "provenance": getattr(engine, "export_provenance", {}),
+        "reset": engine.reset,
+    }
 
 
 class SyncInferenceEngine(InferenceEngine):
@@ -91,6 +130,7 @@ class SyncInferenceEngine(InferenceEngine):
         # The policy was just reset, so a pending task change has nothing stale to flush.
         self._discard_task_change()
 
+    @export_boundary("inference", context=_export_context)
     def get_action(self, obs_frame: dict | None) -> torch.Tensor | EnvTransition | None:
         """Run the full inference pipeline on ``obs_frame`` and return an action tensor.
 

@@ -49,13 +49,14 @@ else:
     layernorm_forward = None
     sdpa_attention_forward = None
     PaliGemmaForConditionalGenerationWithPiGemma = None
-from lerobot.configs import PreTrainedConfig
+from lerobot.configs import FeatureType, PreTrainedConfig
 from lerobot.utils.constants import (
     ACTION,
     OBS_LANGUAGE_ATTENTION_MASK,
     OBS_LANGUAGE_TOKENS,
     OBS_STATE,
 )
+from lerobot.utils.feature_spec import FeatureSpec
 
 from ..common.flow_matching import (
     FlowConvention,
@@ -1068,6 +1069,22 @@ class PI05Policy(PreTrainedPolicy):
     model_class = PI05Pytorch
     # Subclasses whose checkpoints are native LeRobot state dicts use the base loader.
     use_native_pretrained_loader = False
+
+    def validate_chunk_input_features(self, features: tuple[FeatureSpec, ...]) -> None:
+        """Honor native image resizing and masked missing-camera slots."""
+        expected = self.config.input_features or {}
+        supplied = {feature.name: feature for feature in features}
+        required = {name for name, feature in expected.items() if feature.type != FeatureType.VISUAL}
+        if not required <= supplied.keys() or not supplied.keys() <= expected.keys():
+            raise ValueError("PI05 requires all nonvisual inputs and only known camera features.")
+        if not any(expected[name].type == FeatureType.VISUAL for name in supplied):
+            raise ValueError("PI05 requires at least one camera.")
+        for name, feature in supplied.items():
+            if expected[name].type == FeatureType.VISUAL:
+                if feature.kind != "rgb":
+                    raise ValueError(f"PI05 requires RGB camera inputs: {name}.")
+            elif feature.kind != "tensor" or feature.shape != tuple(expected[name].shape):
+                raise ValueError(f"Tensor feature shape differs from checkpoint: {name}.")
 
     def supports_rtc(self) -> bool:
         return True

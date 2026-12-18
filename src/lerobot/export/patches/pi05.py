@@ -1,0 +1,218 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Scoped pi0.5 state-to-prompt capture, preserving native digitization and text.
+
+The pinned LEAPP string backend has no public numeric-to-string lowering. This
+adapter isolates its packed UTF-8 bridge here; neither the model implementation
+nor the Hugging Face tokenizer is replaced.
+"""
+
+from __future__ import annotations
+
+import gc
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import torch
+
+from ._compiler import immutable_inference_compiler_compatibility
+from ._processors import clear_processor_transitions, processor_cache_context
+
+if TYPE_CHECKING:
+    from leapp import FunctionPatch
+
+
+class _StateTextEncoder(torch.nn.Module):
+    """Lower the native 256-bin discretization and decimal join to Torch operations."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("bins", torch.from_numpy(np.linspace(-1, 1, 257)[:-1]))
+        table = torch.zeros(257, 4, dtype=torch.uint8)
+        lengths = []
+        for index, number in enumerate(range(-1, 256)):
+            digits = str(number).encode("ascii")
+            table[index, : len(digits)] = torch.tensor(list(digits), dtype=torch.uint8)
+            table[index, 3] = ord(" ")
+            lengths.append(len(digits))
+        self.register_buffer("digits", table)
+        self.register_buffer("digit_lengths", torch.tensor(lengths, dtype=torch.int64))
+
+    def forward(self, state: torch.Tensor) -> torch.Tensor:
+        """Return one packed string: eight length bytes followed by bounded UTF-8 data."""
+        values = state.to(torch.float64)
+        # np.digitize(..., right=False) counts boundaries <= the input. NumPy
+        # puts NaN above every finite boundary; comparisons alone would not.
+        indices = (values[:, None] >= self.bins.to(values.device)).to(torch.int64).sum(1) - 1
+        indices = torch.where(torch.isnan(values), 255, indices) + 1
+        digits = self.digits.to(values.device)[indices]
+        lengths = self.digit_lengths.to(values.device)[indices]
+        position = torch.arange(4, device=values.device)[None, :]
+        separator = (position == 3) & (
+            torch.arange(state.shape[0], device=values.device)[:, None] < state.shape[0] - 1
+        )
+        keep = (position < lengths[:, None]) | separator
+        keep = keep.reshape(1, -1)
+        data = digits.reshape(1, -1).to(torch.int64)
+        destinations = torch.clamp(keep.to(torch.int64).cumsum(1) - 1, min=0)
+        packed_data = torch.zeros_like(data).scatter_add(1, destinations, torch.where(keep, data, 0))
+        length = keep.to(torch.int64).sum(1, keepdim=True)
+        weights = torch.tensor([256**index for index in range(8)], device=values.device, dtype=torch.int64)
+        header = torch.div(length, weights, rounding_mode="floor").remainder(256)
+        return torch.cat((header, packed_data), dim=1).to(torch.uint8)
+
+
+@lru_cache(maxsize=1)
+def _state_encoder() -> _StateTextEncoder:
+    return _StateTextEncoder()
+
+
+def _native_state_text(state: torch.Tensor) -> str:
+    value = getattr(state, "tensor", state)
+    bins = np.linspace(-1, 1, 257)[:-1]
+    discretized = np.asarray(np.digitize(value.detach().cpu().numpy(), bins=bins)) - 1
+    return " ".join(map(str, discretized))
+
+
+def _state_text(state: torch.Tensor) -> str:
+    # Optional, pinned export boundary. Keep the private string API out of normal
+    # LeRobot imports, and fail clearly rather than publishing frozen state text.
+    from leapp.leapp_graph.datatypes.primitives.traced_string import ACTIVE, TracedString
+
+    capture = ACTIVE.get()
+    sample = _native_state_text(state)
+    if capture is None:
+        if getattr(state, "is_tracing", False):
+            raise RuntimeError("pi0.5 state prompts require a task string registered as an export input")
+        return sample
+    if state.shape[0] == 0:
+        return sample
+    packed = _state_encoder()(state)
+    if getattr(packed, "proxy", None) is None:
+        raise RuntimeError("pi0.5 state prompt formatting requires a traced state tensor")
+    return TracedString.from_packed(sample, capture, packed)
+
+
+def _format_pi05_prompts(
+    state: torch.Tensor, tasks: list[str], *, include_state_in_prompt: bool
+) -> list[str]:
+    """Lower only native prompt formatting to traced numeric and string operations."""
+    state = state.clone()
+    prompt_state = state[:, -1] if state.ndim == 3 else state
+    prompts = []
+    for index, task in enumerate(tasks):
+        cleaned = task.strip().replace("_", " ").replace("\n", " ")
+        if include_state_in_prompt:
+            prompt = "Task: " + cleaned + ", State: " + _state_text(prompt_state[index]) + ";\nAction: "
+        else:
+            prompt = "Task: " + cleaned + ";\nAction: "
+        prompts.append(prompt)
+    return prompts
+
+
+def make_function_patches(component: Any) -> tuple[FunctionPatch, ...]:
+    """Use public patches for the prompt helper and equivalent valid-convolution path."""
+    from leapp import FunctionPatch
+    from torch.nn import functional
+
+    from lerobot.policies.pi05 import processor_pi05
+
+    original_conv2d = functional.conv2d
+
+    def conv2d(
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        stride: Any = 1,
+        padding: Any = 0,
+        dilation: Any = 1,
+        groups: int = 1,
+    ) -> torch.Tensor:
+        # Torch's autocast decomposition drops casts for conv2d.padding.
+        # Numeric zero padding selects the equivalent conv2d.default path.
+        if isinstance(padding, str) and padding == "valid":
+            padding = 0
+        return original_conv2d(input, weight, bias, stride, padding, dilation, groups)
+
+    return (
+        FunctionPatch(processor_pi05, "_format_pi05_prompts", _format_pi05_prompts),
+        FunctionPatch(functional, "conv2d", conv2d),
+    )
+
+
+@contextmanager
+def configure_config(config: Any) -> Iterator[None]:
+    """Avoid torch.compile around the native denoiser while LEAPP captures it."""
+    original = config.compile_model
+    config.compile_model = False
+    try:
+        yield
+    finally:
+        config.compile_model = original
+
+
+@contextmanager
+def validation_context(component: Any, backend: str) -> Iterator[None]:
+    """Offload source weights only while PT2 validates its independent compiled weights."""
+    if backend not in ("pt2", "exported-program"):
+        yield
+        return
+    # ProcessorStep.reset() does not release its last transition. These cached
+    # traced values otherwise retain the entire source-weight capture graph.
+    clear_processor_transitions(component)
+    policy: torch.nn.Module = component.policy
+    devices = {value.device for value in policy.parameters()} | {value.device for value in policy.buffers()}
+    if len(devices) > 1:
+        raise ValueError("pi0.5 PT2 validation requires policy parameters and buffers on one device")
+    device = next(iter(devices), torch.device("cpu"))
+    if device.type == "cpu":
+        yield
+        return
+    if device.type != "cuda":
+        raise ValueError("pi0.5 PT2 validation supports CPU or CUDA policies")
+    failure: BaseException | None = None
+    try:
+        policy.to(device="cpu")
+        gc.collect()
+        torch.cuda.empty_cache()
+        yield
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        gc.collect()
+        torch.cuda.empty_cache()
+        try:
+            policy.to(device=device)
+        except Exception as restore_error:
+            if failure is None:
+                raise
+            failure.add_note(f"Restoring the pi0.5 policy to {device} also failed: {restore_error}")
+            raise failure from restore_error
+
+
+@contextmanager
+def configure(component: Any) -> Iterator[None]:
+    """Scope compiler compatibility and processor-cache ownership around capture."""
+    from leapp.leapp_graph.datatypes.primitives.traced_string import ACTIVE, TracedString
+
+    if not callable(getattr(TracedString, "from_packed", None)) or not hasattr(ACTIVE, "get"):
+        raise RuntimeError("pi0.5 export requires the pinned LEAPP packed-string capture API")
+    _state_encoder()  # Build constant lookup tables before LEAPP installs tracing patches.
+    with immutable_inference_compiler_compatibility(), processor_cache_context(component):
+        yield

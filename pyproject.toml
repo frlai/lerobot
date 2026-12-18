@@ -96,6 +96,13 @@ dependencies = [
 # Optional dependencies
 [project.optional-dependencies]
 
+# Export is optional; deployment can install only the native runtime extra.
+leapp = [
+    "leapp==0.9.0",
+    "lerobot[leapp-runtime]",
+]
+leapp-runtime = ["leapp-rt[onnx]==0.1.0; sys_platform == 'linux'"]
+
 # ── Feature-scoped extras ──────────────────────────────────
 lancedb = [
     "lerobot[dataset]",
@@ -401,6 +408,8 @@ all = [
 ]
 
 [project.scripts]
+lerobot-export-leapp="lerobot.scripts.lerobot_export_leapp:main"
+lerobot-eval-leapp="lerobot.scripts.lerobot_eval_leapp:main"
 lerobot-build-mp4-sidecar="lerobot.scripts.lerobot_build_mp4_sidecar:main"
 lerobot-calibrate="lerobot.scripts.lerobot_calibrate:main"
 lerobot-find-cameras="lerobot.scripts.lerobot_find_cameras:main"

@@ -39,6 +39,8 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from torch import Tensor
 
+from lerobot.export.annotations import export_boundary
+
 if TYPE_CHECKING:
     from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 
@@ -46,7 +48,7 @@ BetaSampler = Callable[[float, float, int], Tensor]
 """Draws ``bsize`` raw ``Beta(alpha, beta)`` samples as ``(alpha, beta, bsize) -> (bsize,)``."""
 
 
-class FlowConvention(str, enum.Enum):
+class FlowConvention(str, enum.Enum):  # noqa: UP042 - Preserve the existing public Enum string behavior.
     """Which end of the ``[0, 1]`` schedule holds the noise.
 
     Both conventions describe the same family of probability paths, they only disagree on
@@ -134,6 +136,7 @@ def sample_beta(
     return raw.to(device, dtype=dtype)
 
 
+@export_boundary("input", name="noise")
 def sample_noise(
     shape,
     device,

@@ -19,6 +19,11 @@ from lerobot.configs import PipelineFeatureType, PolicyFeature
 from .pipeline import ComplementaryDataProcessorStep, ProcessorStepRegistry
 
 
+def _ensure_task_newline(task: str) -> str:
+    """Preserve existing trailing newlines and append one when absent."""
+    return task if task.endswith("\n") else f"{task}\n"
+
+
 # NOTE: The registry name "smolvla_new_line_processor" is kept for backward compatibility
 # with serialized processor configs that reference this name.
 @ProcessorStepRegistry.register(name="smolvla_new_line_processor")
@@ -44,11 +49,10 @@ class NewLineTaskProcessorStep(ComplementaryDataProcessorStep):
         # Handle both string and list of strings
         if isinstance(task, str):
             # Single string: add newline if not present
-            if not task.endswith("\n"):
-                new_complementary_data["task"] = f"{task}\n"
+            new_complementary_data["task"] = _ensure_task_newline(task)
         elif isinstance(task, list) and all(isinstance(t, str) for t in task):
             # List of strings: add newline to each if not present
-            new_complementary_data["task"] = [t if t.endswith("\n") else f"{t}\n" for t in task]
+            new_complementary_data["task"] = [_ensure_task_newline(t) for t in task]
         # If task is neither string nor list of strings, leave unchanged
 
         return new_complementary_data
