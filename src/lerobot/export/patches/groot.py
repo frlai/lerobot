@@ -169,6 +169,24 @@ def _area_resize(src: np.ndarray, dsize: tuple[int, int], interpolation: int = 1
     return value.to(torch.uint8).numpy()
 
 
+def _copy_make_border(
+    src: np.ndarray,
+    top: int,
+    bottom: int,
+    left: int,
+    right: int,
+    borderType: int,  # noqa: N803
+    value: int = 0,
+) -> np.ndarray:
+    """Keep native GR00T's zero-filled HWC letterboxing connected to its input."""
+    import cv2
+
+    if borderType != cv2.BORDER_CONSTANT or value != 0 or src.ndim != 3:
+        raise ValueError("GR00T image export requires HWC constant-zero border padding")
+    image = torch.from_numpy(src).permute(2, 0, 1)
+    return functional.pad(image, (left, right, top, bottom)).permute(1, 2, 0).numpy()
+
+
 def _ascontiguousarray(array: Any, dtype: Any = None) -> np.ndarray:
     """Preserve tracing through NumPy's C-level, subclass-stripping layout conversion."""
     value = torch.from_numpy(np.asarray(array, dtype=dtype))
@@ -249,8 +267,6 @@ def configure(component: Any) -> Iterator[None]:
     for step in component.preprocessor.steps:
         if hasattr(step, "formalize_language") and not step.formalize_language:
             raise ValueError("GR00T export currently requires the checkpoint's native language formalization")
-        if getattr(step, "letter_box_transform", False):
-            raise ValueError("GR00T letterbox image preprocessing requires separate export qualification")
     model = component.policy._groot_model.backbone.model.model
     previous = model.rope_deltas
     caches = [
@@ -280,6 +296,7 @@ def make_function_patches(component: Any) -> tuple[FunctionPatch, ...]:
         FunctionPatch(groot_n1_7, "_compute_n1_7_position_ids", _position_ids),
         FunctionPatch(processor_groot, "_encode_n1_7_vlm", _encode_vlm),
         FunctionPatch(cv2, "resize", _area_resize),
+        FunctionPatch(cv2, "copyMakeBorder", _copy_make_border),
         FunctionPatch(np, "ascontiguousarray", _ascontiguousarray),
         FunctionPatch(
             processing_utils, "render_jinja_template", _chat_renderer(processing_utils.render_jinja_template)

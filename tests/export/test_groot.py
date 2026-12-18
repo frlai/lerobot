@@ -100,7 +100,21 @@ def test_multimodal_positions_keep_native_padding_and_grid_geometry(left, tail):
     torch.testing.assert_close(model.rope_deltas, delta, rtol=0, atol=0)
 
 
-def test_image_capture_keeps_fresh_camera_pixels_live(tmp_path):
+@pytest.mark.parametrize(
+    "shape,target,crop,letterbox,use_torch,backend",
+    [
+        ((256, 256), 256, 0.95, False, False, "onnx"),
+        ((256, 256), 256, 0.95, False, False, "pt2"),
+        ((19, 31), 48, 0.95, True, False, "pt2"),
+        ((31, 19), 48, 0.8, True, False, "pt2"),
+        ((19, 31), 48, 0.95, True, True, "pt2"),
+        ((31, 19), 48, 0.8, True, True, "pt2"),
+        ((480, 640), 256, 0.95, True, True, "pt2"),
+    ],
+)
+def test_image_capture_keeps_fresh_camera_pixels_live(
+    tmp_path, shape, target, crop, letterbox, use_torch, backend
+):
     pytest.importorskip("leapp")
     pytest.importorskip("transformers")
     pytest.importorskip("cv2")
@@ -111,23 +125,29 @@ def test_image_capture_keeps_fresh_camera_pixels_live(tmp_path):
     from lerobot.policies.groot import processor_groot
 
     def pixels(batch):
+        image = batch["image"]
+        transform = processor_groot._transform_n1_7_image_for_vlm_albumentations
+        if use_torch:
+            image = torch.from_numpy(image).permute(2, 0, 1)
+            transform = processor_groot._transform_n1_7_image_for_vlm_torch
         return {
-            "pixels": processor_groot._transform_n1_7_image_for_vlm_albumentations(
-                batch["image"],
-                image_crop_size=[230, 230],
-                image_target_size=[256, 256],
-                shortest_image_edge=256,
-                crop_fraction=0.95,
+            "pixels": transform(
+                image,
+                image_crop_size=None,
+                image_target_size=[target, target],
+                shortest_image_edge=target,
+                crop_fraction=crop,
+                letter_box_transform=letterbox,
             )
         }
 
     pixels.patches = ModelPatches(functions=make_function_patches)
     rng = np.random.default_rng(17)
-    samples = [{"image": rng.integers(0, 256, (256, 256, 3), dtype=np.uint8)} for _ in range(3)]
-    bundle = export_pipeline(pixels, samples, tmp_path / "images", rtol=0, atol=0)
-    runner = LeappRunner(bundle)
+    samples = [{"image": rng.integers(0, 256, (*shape, 3), dtype=np.uint8)} for _ in range(3)]
+    bundle = export_pipeline(pixels, samples, tmp_path / "images", backend=backend, rtol=0, atol=0)
+    runner = LeappRunner(bundle, device="cpu")
     for _ in range(5):
-        sample = {"image": rng.integers(0, 256, (256, 256, 3), dtype=np.uint8)}
+        sample = {"image": rng.integers(0, 256, (*shape, 3), dtype=np.uint8)}
         np.testing.assert_array_equal(runner.run(sample)["pixels"].numpy(), pixels(sample)["pixels"])
 
 
@@ -231,3 +251,13 @@ def test_live_language_cleanup_replays_through_native_tokenizer(tmp_path):
         torch.testing.assert_close(
             runner.run(sample)["input_ids"], tokens(sample)["input_ids"], rtol=0, atol=0
         )
+
+
+def test_letterbox_padding_rejects_other_border_semantics():
+    cv2 = pytest.importorskip("cv2")
+    from lerobot.export.patches.groot import _copy_make_border
+
+    image = np.zeros((3, 5, 3), dtype=np.uint8)
+    for mode, fill in ((cv2.BORDER_REFLECT, 0), (cv2.BORDER_CONSTANT, 1)):
+        with pytest.raises(ValueError, match="constant-zero"):
+            _copy_make_border(image, 1, 1, 0, 0, mode, value=fill)
